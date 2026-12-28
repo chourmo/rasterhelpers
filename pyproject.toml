@@ -1,6 +1,6 @@
 [project]
 name = "rasterhelpers"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 description = "Read a folder of aligned GeoTIFF tiles as one raster"
 readme = "README.md"
@@ -34,7 +34,7 @@ preview = ["pixi-build"]
 
 [tool.pixi.package]
 name = "rasterhelpers"
-version = "0.3.0"
+version = "0.4.0"
 
 [tool.pixi.dependencies]
 python = ">=3.12,<3.15"
