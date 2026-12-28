@@ -233,7 +233,7 @@ def test_read_out_of_the_tiles(series, tmp_path):
         raster = series.read((0, 0, 10, 10))
     assert raster.shape == (20, 20)
     assert not raster.valid.any() and not raster.data.any()
-    assert "1 missing" in (tmp_path / "report.log").read_text()
+    assert "1 tiles of 1 are missing" in (tmp_path / "report.log").read_text()
 
 
 def test_read_past_the_top_left(series, image):
