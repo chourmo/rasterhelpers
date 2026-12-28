@@ -52,6 +52,14 @@ def area_geometry(area, crs: pyproj.CRS) -> tuple[shapely.Geometry | None, Bound
     return geometry, bounds
 
 
+def polygon_area(area, crs: pyproj.CRS) -> tuple[shapely.Geometry | None, Bounds]:
+    """The same as area_geometry, for polygons or bounds only."""
+    polygon, bounds = area_geometry(area, crs)
+    if polygon is not None and polygon.geom_type not in ("Polygon", "MultiPolygon"):
+        raise ValueError(f"the area is not a polygon, but a {polygon.geom_type}")
+    return polygon, bounds
+
+
 def check_margin(margin: float) -> float:
     if not (math.isfinite(margin) and margin >= 0):
         raise ValueError(f"margin must be positive or zero, not {margin}")

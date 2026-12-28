@@ -6,7 +6,7 @@ from affine import Affine
 from rasterio.features import geometry_mask
 
 from rasterhelpers import Raster
-from rasterhelpers import raster as module
+from rasterhelpers import _pixels as module
 
 
 def make(data=None, **changes):
@@ -34,20 +34,24 @@ def test_bands_and_numpy():
     raster = make()
     assert np.shares_memory(raster["b"], raster.data)
     assert raster["b"][0, 0] == 12
-    assert np.asarray(raster) is not None and np.asarray(raster).shape == (2, 3, 4)
+    assert raster[["b", "a"]].bands == ["b", "a"]
+    assert raster[["b"]].data[0, 0, 0] == 12
+    assert np.asarray(raster).shape == (2, 3, 4)
     assert np.asarray(raster, dtype="float32").dtype == "float32"
-    assert np.mean(raster) == raster.data.mean()
-    with pytest.raises(KeyError, match="no band 'c'"):
+    with pytest.raises(KeyError, match="no bands"):
         raster["c"]
 
 
-def test_equality():
-    assert make() == make()
-    assert make() != make(origin=(0.0, 200.0))
-    assert make() != make(valid=np.zeros((3, 4), dtype=bool))
-    assert make() != "raster"
+def test_equals():
+    assert make().equals(make())
+    assert not make().equals(make(origin=(0.0, 200.0)))
+    assert not make().equals(make(valid=np.zeros((3, 4), dtype=bool)))
+    assert not make().equals("raster")
     nan = np.full((2, 3, 4), np.nan)
-    assert make(nan) == make(nan.copy())
+    assert make(nan).equals(make(nan.copy()))
+    # == compares the pixels: it must not be used as a test by mistake
+    with pytest.raises(ValueError, match="equals"):
+        assert make() == make()
     with pytest.raises(TypeError):
         hash(make())
 

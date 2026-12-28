@@ -40,6 +40,28 @@ image.valid  # False without data, or outside of the polygon
 image.bounds, image.transform
 ```
 
+The images can be used in computations, pixel by pixel, when they have the same
+position. `==` compares the pixels, as in numpy; `equals` the whole images.
+
+```python
+height = surface.align(ground) - ground  # on the pixels of ground
+trees = height > 3
+edges = image.with_data(skimage.feature.canny(image["red"]))  # any function
+
+image.stats()  # count, mean, std, min, median, max of each band
+image.zonal(polygons, ["count", "mean"])  # a row by polygon
+image.crop(polygon)
+image.coarsen(4, "max")  # or mean, sum, min
+
+image.to_frame(), image.to_geodataframe(squares=True)  # a row by pixel
+rh.Raster.from_frame(table, "EPSG:3035", 200)  # gridded data
+image.to_tiff("image.tif")
+image.plot()  # needs matplotlib
+```
+
+The types are those of numpy: `a - b` wraps around below 0 for `uint8`, use
+`a.astype("int16") - b`.
+
 `image.data` keeps all the pixels of the bounds, also outside of the polygon.
 `read` refuses more than 100 million pixels, see `max_pixels`.
 
@@ -77,7 +99,9 @@ with rh.report("report.log"):
   first (`gdal_translate -co TILED=YES`).
 - Square tiles, all of the same size, with square pixels.
 - Local files only.
-- Nothing is written, and overviews are not used.
+- Overviews are not used, and not written.
+- `zonal` works on an image in memory, not on a whole series.
+- `to_tiff` needs a CRS with an EPSG code.
 - An alpha band is read as any other band; internal masks and nodata values are
   used to find the pixels without data.
 

@@ -16,7 +16,11 @@ dependencies = [
   "shapely>=2.1.1,<3",
   "async-geotiff>=0.6.0,<0.7",
   "obstore>=0.12.1,<0.13",
+  "tifffile>=2026.9.15",
 ]
+
+[project.optional-dependencies]
+plot = ["matplotlib"]
 
 [build-system]
 build-backend = "hatchling.build"
@@ -41,10 +45,13 @@ shapely = ">=2.2.0,<3"
 geopandas = ">=1.2.1,<2"
 async-geotiff = ">=0.6.0,<0.7"
 obstore = ">=0.12.1,<0.13"
+tifffile = ">=2026.12.12"
 pytest = ">=9.2.0,<10"
 ruff = ">=0.17.8,<0.18"
 # tests only: writes the test files, and reads them back as a reference
 rasterio = ">=1.5.2,<2"
+# Raster.plot only, optional
+matplotlib = "*"
 
 # the oldest supported versions, tested by the CI: Python 3.12 and the lower
 # bounds of the run-dependencies
@@ -58,6 +65,7 @@ pyproj = "3.7.1.*"
 shapely = "2.1.1.*"
 async-geotiff = "0.6.0.*"
 obstore = "0.12.1.*"
+tifffile = "2026.9.15.*"
 pytest = ">=9.2.0,<10"
 rasterio = "*"
 
@@ -79,6 +87,7 @@ pyproj = ">=3.7.1,<4"
 shapely = ">=2.1.1,<3"
 async-geotiff = ">=0.6.0,<0.7"
 obstore = ">=0.12.1,<0.13"
+tifffile = ">=2026.9.15"
 
 [tool.pixi.package.build]
 backend = { name = "pixi-build-python", version = "0.*" }
