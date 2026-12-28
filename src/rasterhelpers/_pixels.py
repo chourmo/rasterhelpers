@@ -4,10 +4,16 @@ import numpy as np
 import pyproj
 import shapely
 
-# side, in pixels, of the squares tested at once against a polygon
-_CELL = 64
 # number of pixels computed at once
 _CHUNK = 16_000_000
+
+
+def ranges(start: np.ndarray, stop: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Integers of several ranges: position of the range, and integer."""
+    count = np.maximum(stop - start, 0)
+    owner = np.repeat(np.arange(len(count)), count)
+    first = np.repeat(np.cumsum(count) - count, count)
+    return owner, np.arange(len(owner)) - first + start[owner]
 
 
 def inside(
@@ -18,37 +24,33 @@ def inside(
 ) -> np.ndarray:
     """If the center of each pixel is in a polygon.
 
-    Squares of pixels are tested first: only those crossed by the outline of the
-    polygon are tested pixel by pixel.
+    Along a row, a pixel is inside after an odd number of crossings of the outline,
+    holes included.
     """
     height, width = shape
-    shapely.prepare(polygon)
-    rows, cols = np.arange(0, height, _CELL), np.arange(0, width, _CELL)
-    row, col = (a.ravel() for a in np.meshgrid(rows, cols, indexing="ij"))
-    boxes = shapely.box(
-        origin[0] + col * resolution,
-        origin[1] - np.minimum(row + _CELL, height) * resolution,
-        origin[0] + np.minimum(col + _CELL, width) * resolution,
-        origin[1] - row * resolution,
+    rings = shapely.get_rings(shapely.get_parts(polygon))
+    xy, ring = shapely.get_coordinates(rings, return_index=True)
+    # in pixels: the centers are integers
+    col = (xy[:, 0] - origin[0]) / resolution - 0.5
+    row = (origin[1] - xy[:, 1]) / resolution - 0.5
+    edge = np.flatnonzero(ring[1:] == ring[:-1])
+    top, bottom = (
+        np.minimum(row[edge], row[edge + 1]),
+        np.maximum(row[edge], row[edge + 1]),
     )
-    full = shapely.contains_properly(polygon, boxes)
-    crossed = shapely.intersects(polygon, boxes) & ~full
-
-    grid_shape = (len(rows), len(cols))
-    mask = full.reshape(grid_shape).repeat(_CELL, axis=0).repeat(_CELL, axis=1)
-    mask = mask[:height, :width]
-
-    step = np.arange(_CELL)
-    row = (row[crossed][:, None, None] + step[None, :, None]).repeat(_CELL, axis=2)
-    col = (col[crossed][:, None, None] + step[None, None, :]).repeat(_CELL, axis=1)
-    kept = (row < height) & (col < width)
-    row, col = row[kept], col[kept]
-    mask[row, col] = shapely.contains_xy(
-        polygon,
-        origin[0] + (col + 0.5) * resolution,
-        origin[1] - (row + 0.5) * resolution,
-    )
-    return mask
+    # an end of an edge is counted with one of its two edges
+    first = np.clip(np.ceil(top), 0, height).astype("int64")
+    last = np.clip(np.ceil(bottom), 0, height).astype("int64")
+    owner, crossed = ranges(first, last)
+    edge = edge[owner]
+    share = (crossed - row[edge]) / (row[edge + 1] - row[edge])
+    crossing = col[edge] + share * (col[edge + 1] - col[edge])
+    # first pixel after the crossing, counted from the top left of the image
+    after = np.clip(np.floor(crossing) + 1, 0, width).astype("int64")
+    turns = np.sort(crossed * width + after)
+    # outside until the first turn, inside until the second...
+    lengths = np.diff(turns, prepend=0, append=height * width)
+    return np.repeat(np.arange(len(lengths)) % 2 == 1, lengths).reshape(shape)
 
 
 def reduce(

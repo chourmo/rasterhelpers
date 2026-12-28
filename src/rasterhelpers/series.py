@@ -3,11 +3,13 @@ import logging
 import math
 import os
 from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from functools import cached_property
 from io import BytesIO
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import geopandas as gpd
 import numpy as np
@@ -15,10 +17,12 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyproj
+import shapely
 
-from . import _reader
+from . import _plan, _reader, _stats
 from ._pixels import inside, reduce
 from .grid import Bounds, Grid, check_margin, polygon_area
+from .group import Group, make_images, map_group, polygon_windows, zonal_group
 from .raster import Raster
 
 logger = logging.getLogger(__name__)
@@ -403,9 +407,7 @@ class RasterSeries:
         """
         names, selected = self._select(bands)
         margin = check_margin(margin)
-        if factor != int(factor) or factor < 1:
-            raise ValueError(f"factor is a number of pixels, not {factor}")
-        factor = int(factor)
+        factor = _check_factor(factor)
         polygon, bounds = polygon_area(area, self.crs)
         window = self.grid._window(bounds, margin, factor)
         first_row, first_col, height, width = window
@@ -415,11 +417,275 @@ class RasterSeries:
                 f"({max_pixels}): read a smaller area, or change max_pixels"
             )
 
+        windows = np.array([window], dtype="int64")
+        tiles, files = self._window_tiles(windows)
+        blocks = _plan.window_blocks(windows, self.grid.tile_size, tiles, files)
+        return self._image(
+            windows[0],
+            blocks,
+            files,
+            self._read_blocks(blocks, files),
+            polygon,
+            (names, selected),
+            factor,
+        )
+
+    # --- many polygons --------------------------------------------------
+
+    def groups(
+        self,
+        polygons: gpd.GeoSeries | gpd.GeoDataFrame,
+        margin: float = 0,
+        bands: list[str] | None = None,
+        factor: int = 1,
+        max_pixels: int = 25_000_000,
+        group_bytes: int = 200_000_000,
+    ) -> list[Group]:
+        """Share polygons in groups of neighbors, to read their images.
+
+        Nothing is read here but headers. ``map`` is simpler when a function gives
+        the result of an image.
+
+        Parameters
+        ----------
+        polygons : geopandas.GeoSeries or geopandas.GeoDataFrame
+            Polygons, in any CRS. The missing and empty ones are left out.
+        margin, bands, factor
+            As in ``read``: each image is the same as with ``read``.
+        max_pixels : int, default 25_000_000
+            Largest number of pixels of an image, before the average and without
+            the margin. A larger
+            polygon, such as a very long street, is cut in square pieces: the
+            valid pixels of the pieces are those of the polygon, each once.
+        group_bytes : int, default 200_000_000
+            Largest size in memory of the blocks of a group. Smaller groups need
+            less memory, but the blocks on their edges are read more often.
+
+        Returns
+        -------
+        list of Group
+            The groups follow each other in space.
+        """
+        shapes = _stats.check_polygons(polygons, self.crs)
+        selection = self._select(bands)
+        margin, factor = check_margin(margin), _check_factor(factor)
+        if max_pixels < factor**2 or group_bytes < 1:
+            raise ValueError("max_pixels and group_bytes are too small")
+        positions, pieces, images, windows = make_images(
+            self, shapes, margin, factor, max_pixels
+        )
+        if not len(windows):
+            return []
+        tiles, files = self._window_tiles(windows)
+        blocks = _plan.window_blocks(windows, self.grid.tile_size, tiles, files)
+        centers = windows[:, :2] + windows[:, 2:] / 2
+        labels = polygons.index
+        groups = [
+            Group(
+                self,
+                labels.take(positions[items]).tolist(),
+                pieces[items].tolist(),
+                positions[items],
+                images[items],
+                windows[items],
+                selection,
+                factor,
+            )
+            for items in _plan.bisect(centers, blocks, group_bytes)
+        ]
+        logger.info(
+            "groups: %d polygons, %d images, %d groups, %d polygons cut",
+            len(shapes),
+            len(windows),
+            len(groups),
+            len(np.unique(positions[pieces > 0])),
+        )
+        return groups
+
+    def map(
+        self,
+        polygons: gpd.GeoSeries | gpd.GeoDataFrame,
+        function: Callable[[Raster], Any],
+        margin: float = 0,
+        bands: list[str] | None = None,
+        factor: int = 1,
+        max_pixels: int = 25_000_000,
+        group_bytes: int = 200_000_000,
+        workers: int = 4,
+        executor: Executor | None = None,
+    ) -> pd.DataFrame:
+        """Result of a function on the image of each polygon.
+
+        The images are read by groups of neighbors (see ``groups``), several groups
+        at the same time.
+
+        Parameters
+        ----------
+        polygons : geopandas.GeoSeries or geopandas.GeoDataFrame
+            Polygons, in any CRS.
+        function : callable
+            Gets a ``Raster`` and returns a dict (a column by key) or a value. It is
+            called in several threads: it must not change shared objects.
+        margin, bands, factor, max_pixels, group_bytes
+            As in ``groups``.
+        workers : int, default 4
+            Number of threads. The memory needed is about ``group_bytes`` and an
+            image for each.
+        executor : concurrent.futures.Executor, optional
+            Used in place of the threads, such as a ``ProcessPoolExecutor`` when
+            the function is mostly Python code. The function must then be in a
+            module, and the processes must not be started with ``fork``.
+
+        Returns
+        -------
+        pandas.DataFrame
+            In the order of the polygons and with their index: the column ``piece``
+            and those of the function (``value`` when it does not return a dict). A
+            polygon cut in pieces (see ``max_pixels``) has a row by piece. The
+            function is not called for the images without valid pixel, whose row is
+            empty.
+        """
+        groups = self.groups(polygons, margin, bands, factor, max_pixels, group_bytes)
+        tasks = [(group, function) for group in groups]
+        results = [
+            r for part in _plan.run(map_group, tasks, workers, executor) for r in part
+        ]
+        # the missing polygons, and those which are large and out of the tiles
+        missing = np.ones(len(polygons), dtype=bool)
+        missing[[position for position, *_ in results]] = False
+        results += [(i, 0, False, None) for i in np.flatnonzero(missing).tolist()]
+        results.sort(key=lambda result: result[:2])
+        logger.info(
+            "map: %d polygons, %d images without data",
+            len(polygons),
+            sum(not called for _, _, called, _ in results),
+        )
+        return _results_table(results, polygons.index)
+
+    def zonal(
+        self,
+        polygons: gpd.GeoSeries | gpd.GeoDataFrame,
+        functions: Sequence[str] = _stats.DEFAULT,
+        bands: list[str] | None = None,
+        group_bytes: int = 200_000_000,
+        workers: int = 4,
+        executor: Executor | None = None,
+    ) -> pd.DataFrame:
+        """Statistics of the valid pixels in each polygon.
+
+        The polygons may have any size: no image is made, the statistics are
+        computed block by block. Only the median keeps the pixels of the polygons
+        of a group in memory.
+
+        Parameters
+        ----------
+        polygons : geopandas.GeoSeries or geopandas.GeoDataFrame
+            Polygons, in any CRS. They may overlap. A pixel is in a polygon when its
+            center is.
+        functions : sequence of str
+            Among ``count``, ``sum``, ``mean``, ``std`` (of the population),
+            ``min``, ``median`` and ``max``.
+        bands : list of str, optional
+            Bands to read, all by default.
+        group_bytes, workers, executor
+            As in ``map``.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Columns such as ``red_mean``, with the index of the polygons; empty
+            for the polygons without valid pixel, but for the count.
+        """
+        functions = _stats.check_functions(functions)
+        names, selected = self._select(bands)
+        shapes = _stats.check_polygons(polygons, self.crs)
+        known = np.flatnonzero(shapes != None)  # noqa: E711
+        rows = [
+            [0 if name == "count" else None for _ in names for name in functions]
+            for _ in shapes
+        ]
+        if len(known):
+            bounds = shapely.bounds(shapes[known])
+            windows = polygon_windows(self.grid, shapes[known])
+            tiles, files = self._window_tiles(windows)
+            blocks, _ = _plan.polygon_blocks(shapes[known], self.grid, tiles, files)
+            centers = (bounds[:, :2] + bounds[:, 2:]) / 2
+            tasks = [
+                (self, known[items], shapes[known[items]], functions, selected)
+                for items in _plan.bisect(centers, blocks, group_bytes)
+            ]
+            for positions, found in _plan.run(zonal_group, tasks, workers, executor):
+                for position, row in zip(positions.tolist(), found, strict=True):
+                    rows[position] = row
+        return _stats.table(rows, _stats.names(names, functions), polygons.index)
+
+    # --- blocks ---------------------------------------------------------
+
+    def _window_tiles(self, windows: np.ndarray) -> tuple[tuple, dict]:
+        """Tiles of windows which have a file (item, position in the series, tile_x
+        and tile_y), and the open files by position."""
+        item, tile_x, tile_y = _plan.window_tiles(windows, self.grid.tile_size)
+        tile = self._find(tile_x, tile_y)
+        found = tile >= 0
+        if not found.all():
+            logger.info("%d tiles of %d are missing", (~found).sum(), len(tile))
+        used = np.unique(tile[found])
+        files = dict(zip(used.tolist(), self._open(used), strict=True))
+        return (item[found], tile[found], tile_x[found], tile_y[found]), files
+
+    def _read_blocks(
+        self, blocks: _plan.Blocks, files: dict[int, _reader.TiffFile]
+    ) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+        positions = {tile: i for i, tile in enumerate(files)}
+        number = np.array([positions[tile] for tile in blocks.tile.tolist()], int)
+        return _reader.read_blocks(
+            list(files.values()), number, blocks.block_x, blocks.block_y
+        )
+
+    def _block_window(self, blocks: _plan.Blocks, i: int, files) -> tuple[int, ...]:
+        """First row, first column, height and width of a block in the grid. The
+        last blocks of a file go past the tile: this part is left out."""
+        tile = int(blocks.tile[i])
+        file, size = files[tile], self.grid.tile_size
+        tile_x, tile_y = self._index[tile]
+        top = int(blocks.block_y[i]) * file.block_height
+        left = int(blocks.block_x[i]) * file.block_width
+        return (
+            int(tile_y) * size + top,
+            int(tile_x) * size + left,
+            min(file.block_height, size - top),
+            min(file.block_width, size - left),
+        )
+
+    def _image(
+        self,
+        window: np.ndarray,
+        blocks: _plan.Blocks,
+        files: dict[int, _reader.TiffFile],
+        found: Iterable[tuple[int, np.ndarray, np.ndarray]],
+        polygon: shapely.Geometry | None,
+        bands: tuple[list[str], list[int]],
+        factor: int,
+    ) -> Raster:
+        """Image of a window, from its blocks: position in ``blocks``, pixels and
+        if they have data."""
+        names, selected = bands
+        first_row, first_col, height, width = window.tolist()
         fill = _reader.as_dtype(self.nodata, np.dtype(self.dtype))
         fill = 0 if fill is None else fill
         data = np.full((len(selected), height, width), fill, dtype=self.dtype)
         valid = np.zeros((height, width), dtype=bool)
-        self._fill(window, selected, data, valid)
+        for i, pixels, pixels_valid in found:
+            row, col, rows, cols = self._block_window(blocks, i, files)
+            # of the block in the window
+            row, col = row - first_row, col - first_col
+            top, left = max(row, 0), max(col, 0)
+            bottom, right = min(row + rows, height), min(col + cols, width)
+            target = slice(top, bottom), slice(left, right)
+            source = slice(top - row, bottom - row), slice(left - col, right - col)
+            for band, position in enumerate(selected):
+                data[band][target] = pixels[position][source]
+            valid[target] = pixels_valid[source]
 
         if factor > 1:
             data, valid = reduce(data, valid, factor, fill)
@@ -428,70 +694,10 @@ class RasterSeries:
             self.grid.origin[0] + first_col * resolution,
             self.grid.origin[1] - first_row * resolution,
         )
+        resolution *= factor
         if polygon is not None:
-            valid &= inside(polygon, origin, resolution * factor, valid.shape)
-        return Raster(data, valid, self.crs, origin, resolution * factor, names)
-
-    def _fill(self, window, selected, data: np.ndarray, valid: np.ndarray) -> None:
-        """Copy the pixels of a window of the grid in arrays."""
-        first_row, first_col, height, width = window
-        size = self.grid.tile_size
-        tile_y, tile_x = np.meshgrid(
-            np.arange(first_row // size, (first_row + height - 1) // size + 1),
-            np.arange(first_col // size, (first_col + width - 1) // size + 1),
-            indexing="ij",
-        )
-        tile = self._find(tile_x.ravel(), tile_y.ravel())
-        found = tile >= 0
-        logger.log(
-            logging.DEBUG if found.all() else logging.INFO,
-            "read: %d x %d pixels, %d tiles, %d missing",
-            width,
-            height,
-            len(tile),
-            (~found).sum(),
-        )
-        if not found.any():
-            return
-        files = self._open(tile[found])
-        # position of the tiles in the window
-        tops = tile_y.ravel()[found] * size - first_row
-        lefts = tile_x.ravel()[found] * size - first_col
-
-        parts = []
-        for i, (file, top, left) in enumerate(zip(files, tops, lefts, strict=True)):
-            block_y, block_x = np.meshgrid(
-                np.arange(
-                    max(-top, 0) // file.block_height,
-                    (min(height - top, size) - 1) // file.block_height + 1,
-                ),
-                np.arange(
-                    max(-left, 0) // file.block_width,
-                    (min(width - left, size) - 1) // file.block_width + 1,
-                ),
-                indexing="ij",
-            )
-            parts.append((np.full(block_y.size, i), block_x.ravel(), block_y.ravel()))
-        number, block_x, block_y = (np.concatenate(p) for p in zip(*parts, strict=True))
-
-        for i, pixels, pixels_valid in _reader.read_blocks(
-            files, number, block_x, block_y
-        ):
-            file, top, left = files[number[i]], tops[number[i]], lefts[number[i]]
-            # of the block in the window; the last blocks go past the tile
-            row = top + block_y[i] * file.block_height
-            col = left + block_x[i] * file.block_width
-            row_start, col_start = max(row, 0), max(col, 0)
-            row_end = min(row + file.block_height, top + size, height)
-            col_end = min(col + file.block_width, left + size, width)
-            target = slice(row_start, row_end), slice(col_start, col_end)
-            source = (
-                slice(row_start - row, row_end - row),
-                slice(col_start - col, col_end - col),
-            )
-            for band, position in enumerate(selected):
-                data[band][target] = pixels[position][source]
-            valid[target] = pixels_valid[source]
+            valid &= inside(polygon, origin, resolution, valid.shape)
+        return Raster(data, valid, self.crs, origin, resolution, names)
 
     # --- helpers --------------------------------------------------------
 
@@ -536,6 +742,38 @@ class RasterSeries:
         if unknown or not names:
             raise ValueError(f"no bands {unknown}, the bands are {self.bands}")
         return names, [self.bands.index(name) for name in names]
+
+
+def _check_factor(factor: int) -> int:
+    if factor != int(factor) or factor < 1:
+        raise ValueError(f"factor is a number of pixels, not {factor}")
+    return int(factor)
+
+
+def _results_table(results: list[tuple], index: pd.Index) -> pd.DataFrame:
+    """Table of the results of ``map``, from their position and piece."""
+    rows = [
+        (result if isinstance(result, dict) else {"value": result}) if called else {}
+        for _, _, called, result in results
+    ]
+    names = list(dict.fromkeys(name for row in rows for name in row))
+    columns = {"piece": _column([piece for _, piece, _, _ in results])}
+    if "piece" in names:
+        raise ValueError("the function cannot return a column named piece")
+    columns |= {name: _column([row.get(name) for row in rows]) for name in names}
+    positions = np.array([position for position, *_ in results], dtype="int64")
+    return pd.DataFrame(columns, index=index.take(positions))
+
+
+def _column(values: list) -> pd.api.extensions.ExtensionArray | np.ndarray:
+    """Arrow array, or objects for the values which are not of an Arrow type."""
+    try:
+        array = pa.array(values, from_pandas=True)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+        objects = np.empty(len(values), dtype=object)
+        objects[:] = values
+        return objects
+    return pd.array(array, dtype=pd.ArrowDtype(array.type))
 
 
 def _check_same(files: list[_reader.TiffFile], name: str, value) -> None:

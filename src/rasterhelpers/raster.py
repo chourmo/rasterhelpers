@@ -1,5 +1,5 @@
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Self
@@ -11,20 +11,9 @@ import pyarrow as pa
 import pyproj
 import shapely
 
-from . import _pixels
+from . import _pixels, _stats
 from ._writer import write_tiff
 from .grid import Bounds, Grid, check_margin, crs_name, polygon_area
-
-_STATS: dict[str, Callable[[np.ndarray], float]] = {
-    "count": len,
-    "sum": np.sum,
-    "mean": np.mean,
-    "std": np.std,
-    "min": np.min,
-    "median": np.median,
-    "max": np.max,
-}
-_DEFAULT_STATS = ("count", "mean", "std", "min", "median", "max")
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -333,7 +322,7 @@ class Raster(np.lib.mixins.NDArrayOperatorsMixin):
 
     # --- statistics -----------------------------------------------------
 
-    def stats(self, functions: Sequence[str] = _DEFAULT_STATS) -> pd.DataFrame:
+    def stats(self, functions: Sequence[str] = _stats.DEFAULT) -> pd.DataFrame:
         """Statistics of the valid pixels, a row by band.
 
         Parameters
@@ -347,14 +336,14 @@ class Raster(np.lib.mixins.NDArrayOperatorsMixin):
         pandas.DataFrame
             Empty when there is no valid pixel, but for the count.
         """
-        functions = _check_functions(functions)
-        rows = [_compute(band[self.valid], functions) for band in self.data]
-        return _table(rows, functions, pd.Index(self.bands, name="band"))
+        functions = _stats.check_functions(functions)
+        rows = [_stats.compute(band[self.valid], functions) for band in self.data]
+        return _stats.table(rows, functions, pd.Index(self.bands, name="band"))
 
     def zonal(
         self,
         polygons: gpd.GeoSeries | gpd.GeoDataFrame,
-        functions: Sequence[str] = _DEFAULT_STATS,
+        functions: Sequence[str] = _stats.DEFAULT,
     ) -> pd.DataFrame:
         """Statistics of the valid pixels in each polygon.
 
@@ -373,29 +362,20 @@ class Raster(np.lib.mixins.NDArrayOperatorsMixin):
             Columns such as ``red_mean``, with the index of the polygons; empty
             for the polygons without valid pixel, but for the count.
         """
-        functions = _check_functions(functions)
-        if not isinstance(polygons, gpd.GeoDataFrame | gpd.GeoSeries):
-            raise TypeError("polygons must be a GeoSeries or a GeoDataFrame")
-        shapes = polygons.geometry
-        if shapes.crs is None:
-            raise ValueError("the polygons have no CRS, set it with set_crs")
-        shapes = shapes.to_crs(self.crs)
-        # -1: missing geometry
-        kinds = [shapely.GeometryType.POLYGON, shapely.GeometryType.MULTIPOLYGON, -1]
-        if not np.isin(shapely.get_type_id(shapes.array), kinds).all():
-            raise ValueError("all the geometries must be polygons")
+        functions = _stats.check_functions(functions)
+        shapes = _stats.check_polygons(polygons, self.crs)
         # each polygon has its own window of the image: one turn by polygon
         rows = []
         for shape in shapes:
             pixels = self.data[:, :0, 0]
-            if shape is not None and not shape.is_empty:
+            if shape is not None:
                 window = self._window(shape.bounds)
                 if window is not None:
                     part = self._slice(*window)
                     pixels = part.data[:, part.valid & part._inside(shape)]
-            rows.append([v for band in pixels for v in _compute(band, functions)])
-        names = [f"{band}_{name}" for band in self.bands for name in functions]
-        return _table(rows, names, polygons.index)
+            rows.append([v for band in pixels for v in _stats.compute(band, functions)])
+        names = _stats.names(self.bands, functions)
+        return _stats.table(rows, names, polygons.index)
 
     # --- tables ---------------------------------------------------------
 
@@ -586,44 +566,6 @@ class Raster(np.lib.mixins.NDArrayOperatorsMixin):
         xmin, ymin, xmax, ymax = self.bounds
         ax.imshow(pixels, **({"extent": (xmin, xmax, ymin, ymax)} | kwargs))
         return ax
-
-
-def _check_functions(functions: Sequence[str]) -> list[str]:
-    functions = [functions] if isinstance(functions, str) else list(functions)
-    unknown = [name for name in functions if name not in _STATS]
-    if unknown or not functions:
-        raise ValueError(f"no functions {unknown}, among {list(_STATS)}")
-    return functions
-
-
-def _compute(values: np.ndarray, functions: list[str]) -> list[float | None]:
-    """Statistics of the values of a band, None without values."""
-    if values.dtype.kind == "f":
-        values = values[~np.isnan(values)]
-        # the sums of float32 are not precise enough
-        values = values.astype("float64", copy=False)
-    if not len(values):
-        return [0 if name == "count" else None for name in functions]
-    return [
-        _STATS[name](values).item() if name != "count" else len(values)
-        for name in functions
-    ]
-
-
-def _table(rows: list[list], names: list[str], index: pd.Index) -> pd.DataFrame:
-    columns = zip(*rows, strict=True) if rows else [[] for _ in names]
-    return pd.DataFrame(
-        {
-            name: pd.array(
-                list(values),
-                dtype="int64[pyarrow]"
-                if name.endswith("count")
-                else "float64[pyarrow]",
-            )
-            for name, values in zip(names, columns, strict=True)
-        },
-        index=index,
-    )
 
 
 def _arrow(values: np.ndarray) -> pd.api.extensions.ExtensionArray:

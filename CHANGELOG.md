@@ -3,6 +3,15 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## 0.2.0 (2026-12-28)
+
+- Many polygons, by groups of neighbors: `RasterSeries.map` (a function on the
+  image of each polygon), `RasterSeries.zonal` (statistics, for polygons of any
+  size) and `RasterSeries.groups` (`Group`). The blocks of a group are read once,
+  the groups are computed in several threads, or in processes. The very large
+  polygons are cut in pieces.
+- The mask of the polygons is computed faster.
+
 ## 0.1.0 (not published)
 
 - First version: `RasterSeries`, a folder of aligned GeoTIFF tiles read as one

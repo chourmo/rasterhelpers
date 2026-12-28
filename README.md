@@ -68,6 +68,38 @@ The types are those of numpy: `a - b` wraps around below 0 for `uint8`, use
 A shapely geometry or bounds are in the CRS of the series; a GeoSeries or a
 GeoDataFrame can be in any CRS. The images are never reprojected.
 
+## Many polygons
+
+```python
+def analyse(image):  # a Raster: the same as series.read(street)
+    red = image["red"][image.valid]
+    return {"red": red.mean(), "pixels": len(red)}
+
+series.map(streets, analyse, margin=2, factor=4)  # a row by street
+series.zonal(streets, ["count", "mean", "std"])  # statistics, without images
+```
+
+The polygons are shared in groups of neighbors. The blocks of a group are read
+once, and several groups are computed at the same time, in 4 threads by default
+(`workers`). `group_bytes` limits the memory of a group.
+
+- A polygon larger than `max_pixels` (25 million), such as a very long street, is
+  cut in square pieces: a row by piece, numbered in the column `piece`. To cut a
+  street across its axis, cut its line before. `zonal` has no limit of size.
+- The function is not called for the polygons without valid pixel: their row is
+  empty.
+- For a function which is mostly Python code, give a
+  `ProcessPoolExecutor(8, mp_context=multiprocessing.get_context("spawn"))` as
+  `executor`; the function must be in a module.
+
+The groups can also be used directly:
+
+```python
+for group in series.groups(streets):
+    for label, piece, image in group:
+        ...
+```
+
 ## Index
 
 ```python
@@ -100,7 +132,6 @@ with rh.report("report.log"):
 - Square tiles, all of the same size, with square pixels.
 - Local files only.
 - Overviews are not used, and not written.
-- `zonal` works on an image in memory, not on a whole series.
 - `to_tiff` needs a CRS with an EPSG code.
 - An alpha band is read as any other band; internal masks and nodata values are
   used to find the pixels without data.
