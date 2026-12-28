@@ -3,6 +3,13 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## 0.3.0 (2026-12-28)
+
+- Obstacles around points, on a surface model: `RasterSeries.sunlight` (shade at
+  some times), `RasterSeries.sky_view` (sky view factor) and `RasterSeries.horizon`
+  (angles by direction). `sun_position` gives the position of the sun, without
+  another package.
+
 ## 0.2.0 (2026-12-28)
 
 - Many polygons, by groups of neighbors: `RasterSeries.map` (a function on the
