@@ -3,6 +3,14 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## 0.4.0 (2026-12-28)
+
+- Models in the ONNX format, with onnxruntime (optional): `Model` keeps the classes,
+  the resolution and the normalization (`to_json`, `from_json`),
+  `RasterSeries.segment` gives the class of each pixel of an area and
+  `RasterSeries.detect` the boxes of the objects (YOLO 5, 7 and 8).
+- `RasterSeries.windows`: square windows of a fixed size which cover an area.
+
 ## 0.3.0 (2026-12-28)
 
 - Obstacles around points, on a surface model: `RasterSeries.sunlight` (shade at

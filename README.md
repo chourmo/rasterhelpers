@@ -132,6 +132,8 @@ rh.Raster.from_frame(table, pixels.crs, image.resolution).to_tiff("sky.tif")
 - The trees are opaque, also in winter, and the space under a bridge is full. With
   `ground`, a point under a tree, a bridge or a roof is in the shade and does not see
   the sky; without it, the points are on the surface.
+- For a street on a bridge, leave out `ground`: its points would be under the bridge.
+- On water, a LiDAR surface is often interpolated: the results are not reliable.
 - `distance` is the farthest obstacle: 200 m for `sky_view`, 500 m for `horizon` and
   1 km for `sunlight`. The time grows slowly with it, but not the memory: each thread
   reads the surface up to this distance around its points. The distant relief is not
@@ -140,6 +142,43 @@ rh.Raster.from_frame(table, pixels.crs, image.resolution).to_tiff("sky.tif")
   obstacle thinner than 5 % of its distance can be missed.
 - Where the surface is missing, nothing hides the sun: the number of points concerned
   is in the log.
+
+## Models
+
+A model in the ONNX format, applied to an area much larger than its images. It needs
+`onnxruntime` (`pixi add onnxruntime`), which is not installed with the package.
+
+```python
+cars = rh.Model("cars.onnx", ["car"], resolution=0.1, std=255)
+series.detect(cars, area, score=0.3)  # a box by object, with its class and score
+
+land = rh.Model(
+    "land_cover.onnx",
+    ["building", "road", "tree"],  # in the order of the model, None if not used
+    resolution=0.2,
+    mean=[105.1, 110.9, 101.8],  # by band: the model gets (pixels - mean) / std
+    std=[52.2, 45.4, 44.0],
+)
+cover = series.segment(land, area)  # a Raster: positions in land.classes
+(cover == land.classes.index("tree")).zonal(streets, ["mean"])  # share of trees
+
+land.to_json("land_cover.json")  # the description, next to the model
+land = rh.Model.from_json("land_cover.json")
+```
+
+- The classes, the resolution, `mean` and `std` are in the documentation of a model. A
+  wrong value gives no error, but a bad result.
+- `segment` needs a score by class and pixel, `detect` the output of a YOLO model with
+  upright boxes (versions 5, 7 and 8).
+- The images overlap (`overlap`, in pixels), and only the core of each one is kept.
+- The graphics card is used when onnxruntime can (CUDA, or CoreML on a Mac), else the
+  processor. It is not always faster, mostly for transformers: compare with
+  `providers=["CPUExecutionProvider"]`.
+- The models are not in the package: check their licence, and that of their training
+  data.
+
+For another use, `series.windows(area, size=512, overlap=128, factor=4)` gives the
+square windows, for `map` or `groups` with the same `factor`.
 
 ## Index
 
