@@ -259,7 +259,7 @@ def test_read_a_polygon(series, image):
     assert raster.valid.sum() == pytest.approx(polygon.area / RESOLUTION**2, rel=0.02)
 
     area = gpd.GeoDataFrame(geometry=[polygon], crs="EPSG:2154")
-    assert series.read(area, bands=["green"]) == raster
+    assert series.read(area, bands=["green"]).equals(raster)
 
 
 def test_read_with_a_factor(series, image):
@@ -269,7 +269,7 @@ def test_read_with_a_factor(series, image):
     np.testing.assert_array_equal(raster.data, np.rint(expected))
     # the squares do not depend on the area
     moved = series.read(bounds(197, 198, 6, 5), factor=4)
-    assert moved == raster
+    assert moved.equals(raster)
 
 
 def test_read_errors(series):

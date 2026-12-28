@@ -17,8 +17,9 @@ import pyarrow.parquet as pq
 import pyproj
 
 from . import _reader
-from .grid import Bounds, Grid, area_geometry, check_margin
-from .raster import Raster, inside, reduce
+from ._pixels import inside, reduce
+from .grid import Bounds, Grid, check_margin, polygon_area
+from .raster import Raster
 
 logger = logging.getLogger(__name__)
 
@@ -405,9 +406,7 @@ class RasterSeries:
         if factor != int(factor) or factor < 1:
             raise ValueError(f"factor is a number of pixels, not {factor}")
         factor = int(factor)
-        polygon, bounds = area_geometry(area, self.crs)
-        if polygon is not None and polygon.geom_type not in ("Polygon", "MultiPolygon"):
-            raise ValueError(f"the area is not a polygon, but a {polygon.geom_type}")
+        polygon, bounds = polygon_area(area, self.crs)
         window = self.grid._window(bounds, margin, factor)
         first_row, first_col, height, width = window
         if max_pixels is not None and height * width > max_pixels:
