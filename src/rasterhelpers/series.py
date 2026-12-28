@@ -19,11 +19,12 @@ import pyarrow.parquet as pq
 import pyproj
 import shapely
 
-from . import _plan, _reader, _stats
+from . import _plan, _reader, _stats, _terrain
 from ._pixels import inside, reduce
 from .grid import Bounds, Grid, check_margin, polygon_area
 from .group import Group, make_images, map_group, polygon_windows, zonal_group
 from .raster import Raster
+from .sun import check_times, north, sun_position
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,8 @@ INDEX_VERSION = 1
 _COLUMNS = ["tile_x", "tile_y", "path", "geometry"]
 # distance, in pixels, between a tile and the grid
 _TOLERANCE = 0.01
+# largest image of the surface around points, in pixels
+_MAX_SURFACE = 100_000_000
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -733,6 +736,218 @@ class RasterSeries:
                 )
         return files
 
+    # --- obstacles around points -----------------------------------------
+
+    def horizon(
+        self,
+        points: gpd.GeoSeries | gpd.GeoDataFrame,
+        azimuths: Sequence[float],
+        ground: Self | None = None,
+        height: float = 0,
+        distance: float = 500,
+        workers: int = 4,
+    ) -> pd.DataFrame:
+        """Angle of the highest obstacle around points, on a surface model.
+
+        The series has a single band: the altitude of the top of the ground, the
+        buildings and the trees, in the unit of the CRS. The trees are opaque, and
+        the space under a bridge is full.
+
+        Parameters
+        ----------
+        points : geopandas.GeoSeries or geopandas.GeoDataFrame
+            Points, in any CRS.
+        azimuths : sequence of float
+            Directions, in degrees from the geographic north, clockwise.
+        ground : RasterSeries, optional
+            Altitude of the ground, for the altitude of the points; its grid may be
+            different. Without it the points are on the surface: on the roofs and on
+            the trees. With it, the points under a tree, a bridge or a roof have an
+            obstacle of 90 degrees in all the directions.
+        height : float, default 0
+            Height of the points above the ground.
+        distance : float, default 500
+            Farthest obstacles, in the unit of the CRS.
+        workers : int, default 4
+            Number of threads. Each one keeps an image of the surface in memory, of
+            up to three times ``distance`` on each side.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Angles above the horizontal, in degrees, with the index of the points and
+            a column by azimuth. They are negative above lower surroundings, and
+            empty for the points without altitude and the directions without data.
+
+        Notes
+        -----
+        The surface is read at each pixel near the point, then at steps of 5 % of the
+        distance, where the highest pixel of a square of half a step is used. An
+        obstacle thinner than 5 % of its distance, such as a wall of 50 cm at 100 m,
+        can be missed.
+        """
+        azimuths = np.asarray(azimuths, dtype="float64")
+        if azimuths.ndim != 1 or not np.isfinite(azimuths).all():
+            raise ValueError("azimuths is a list of angles, in degrees")
+
+        def compute(around: _Around) -> np.ndarray:
+            return around.angles(azimuths)
+
+        values, _ = self._around(
+            points, ground, height, distance, workers, compute, len(azimuths)
+        )
+        return _table(values, azimuths.tolist(), points.index)
+
+    def sunlight(
+        self,
+        points: gpd.GeoSeries | gpd.GeoDataFrame,
+        times: pd.DatetimeIndex,
+        ground: Self | None = None,
+        height: float = 0,
+        distance: float = 1000,
+        workers: int = 4,
+    ) -> pd.DataFrame:
+        """Points in the sun at some times, on a surface model.
+
+        Parameters
+        ----------
+        points : geopandas.GeoSeries or geopandas.GeoDataFrame
+            Points, in any CRS.
+        times : pandas.DatetimeIndex
+            Times with a time zone.
+        ground, height, workers
+            As in ``horizon``.
+        distance : float, default 1000
+            Farthest obstacles. A building of 50 m hides a sun at 3 degrees from
+            about 1 km.
+
+        Returns
+        -------
+        pandas.DataFrame
+            True in the sun and False in the shade or at night, with the index of the
+            points and a column by time; empty for the points without altitude. The
+            mean of a row is the part of the times in the sun.
+
+        See Also
+        --------
+        sun_position : position of the sun used here, at the center of each group of
+            neighbor points.
+        """
+        times = check_times(times)
+
+        def compute(around: _Around) -> np.ndarray:
+            return around.sun(times)
+
+        values, known = self._around(
+            points, ground, height, distance, workers, compute, len(times)
+        )
+        return pd.DataFrame(
+            {
+                time: pd.array(
+                    pa.array(column, mask=~known), dtype=pd.ArrowDtype(pa.bool_())
+                )
+                for time, column in zip(times, values.T.astype(bool), strict=True)
+            },
+            index=points.index,
+            columns=times,
+        )
+
+    def sky_view(
+        self,
+        points: gpd.GeoSeries | gpd.GeoDataFrame,
+        ground: Self | None = None,
+        height: float = 0,
+        distance: float = 200,
+        directions: int = 36,
+        workers: int = 4,
+    ) -> pd.Series:
+        """Sky view factor of points, on a surface model.
+
+        Part of the light of an even sky received by a horizontal ground: 1 in an open
+        plain, 0 under a tree or a bridge. It is the mean of the squared cosine of the
+        horizon angles.
+
+        Parameters
+        ----------
+        points : geopandas.GeoSeries or geopandas.GeoDataFrame
+            Points, in any CRS.
+        ground, height, workers
+            As in ``horizon``.
+        distance : float, default 200
+            Farthest obstacles.
+        directions : int, default 36
+            Number of directions, at even angles.
+
+        Returns
+        -------
+        pandas.Series
+            Values from 0 to 1, with the index of the points; empty for the points
+            without altitude.
+        """
+        if directions != int(directions) or directions < 4:
+            raise ValueError(f"directions is a number, at least 4, not {directions}")
+        azimuths = np.arange(int(directions)) * 360 / int(directions)
+
+        def compute(around: _Around) -> np.ndarray:
+            angles = np.radians(np.maximum(np.nan_to_num(around.angles(azimuths)), 0))
+            return np.square(np.cos(angles)).mean(axis=1, keepdims=True)
+
+        values, _ = self._around(points, ground, height, distance, workers, compute, 1)
+        return _table(values, ["sky_view"], points.index)["sky_view"]
+
+    def _around(
+        self, points, ground, height, distance, workers, compute, width
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Result of a function of the surface around each point, in ``width``
+        columns, and points with an altitude. The points are computed by squares of
+        the ground."""
+        if len(self.bands) != 1:
+            raise ValueError(f"a surface has a single band, not {self.bands}")
+        if not self.crs.is_projected:
+            raise ValueError("the distances need a projected CRS")
+        if not (math.isfinite(distance) and distance > 0):
+            raise ValueError(f"distance is a positive length, not {distance}")
+        if not math.isfinite(height):
+            raise ValueError(f"height is a length, not {height}")
+        resolution = self.grid.resolution
+        side = max(distance, 256 * resolution)
+        if ((side + 2 * distance) / resolution) ** 2 > _MAX_SURFACE:
+            raise ValueError(
+                f"distance is too long for pixels of {resolution}: read a coarser "
+                "surface, such as the images of read(factor=4)"
+            )
+        surface = self.sample(points).iloc[:, 0].to_numpy("float64", na_value=np.nan)
+        base = surface
+        if ground is not None:
+            if len(ground.bands) != 1:
+                raise ValueError(f"a ground has a single band, not {ground.bands}")
+            base = ground.sample(points).iloc[:, 0]
+            base = base.to_numpy("float64", na_value=np.nan)
+        known = np.isfinite(base)
+        covered = known & (surface - base > _terrain.COVER)
+        geometry = points.geometry.to_crs(self.crs)
+        x, y = geometry.x.to_numpy("float64"), geometry.y.to_numpy("float64")
+
+        rows = np.flatnonzero(known)
+        squares = pd.DataFrame({"x": x[rows] // side, "y": y[rows] // side})
+        tasks = [
+            (self, rows[part], x, y, base + height, covered, distance, compute)
+            for part in squares.groupby(["x", "y"]).indices.values()
+        ]
+        results = _plan.run(_around_square, tasks, workers, None)
+        values = np.full((len(points), width), np.nan)
+        for part, result, _ in results:
+            values[part] = result
+        logger.info(
+            "surface: %d points, %d without altitude, %d under a tree, a bridge or a "
+            "roof, %d with a part of the surroundings out of the tiles",
+            len(points),
+            (~known).sum(),
+            covered.sum(),
+            sum(missing for *_, missing in results),
+        )
+        return values, known
+
     def _select(self, bands: list[str] | None) -> tuple[list[str], list[int]]:
         """Names and positions of bands."""
         if bands is None:
@@ -797,3 +1012,119 @@ def _relative(path: str, folder: Path) -> str:
 
 def _empty(band: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return ~valid | np.isnan(band) if band.dtype.kind == "f" else ~valid
+
+
+@dataclass(frozen=True, eq=False)
+class _Around:
+    """Surface around neighbor points."""
+
+    surface: _terrain.Surface
+    row: np.ndarray
+    col: np.ndarray
+    altitude: np.ndarray
+    covered: np.ndarray
+    distance: float
+    resolution: float
+    # position of the center on the earth, and direction of the north in the image
+    center: tuple[float, float, float]
+
+    def tangents(self, azimuth: float, distance: float) -> np.ndarray:
+        """Tangent of the highest obstacle in a direction, in degrees from the north."""
+        angle = math.radians(azimuth + self.center[2])
+        far = min(distance, self.distance) / self.resolution
+        result = np.empty(len(self.row), dtype="float32")
+        for start in range(0, len(self.row), _terrain.CHUNK):
+            part = slice(start, start + _terrain.CHUNK)
+            result[part] = self.surface.tangents(
+                self.row[part],
+                self.col[part],
+                self.altitude[part],
+                angle,
+                far,
+                self.resolution,
+            )
+        result[self.covered] = np.inf
+        return result
+
+    def angles(self, azimuths: np.ndarray) -> np.ndarray:
+        """Angles of the obstacles, in degrees; NaN where nothing is known."""
+        result = np.empty((len(self.row), len(azimuths)))
+        for i, azimuth in enumerate(azimuths.tolist()):
+            tangents = self.tangents(azimuth, self.distance)
+            result[:, i] = np.degrees(np.arctan(tangents))
+            result[tangents == -np.inf, i] = np.nan
+        return result
+
+    def sun(self, times: pd.DatetimeIndex) -> np.ndarray:
+        """1 in the sun, 0 in the shade."""
+        longitude, latitude, _ = self.center
+        sun = sun_position(times, longitude, latitude)
+        result = np.zeros((len(self.row), len(times)))
+        highest = float(self.surface.altitudes.max(initial=-np.inf))
+        rise = max(highest - float(self.altitude.min()), 0)
+        for i, (azimuth, elevation) in enumerate(sun.itertuples(index=False)):
+            if elevation <= 0:
+                continue
+            tangent = math.tan(math.radians(elevation))
+            # nothing is high enough to hide the sun from farther
+            far = rise / tangent + self.resolution
+            result[:, i] = self.tangents(azimuth, far) < tangent
+        return result
+
+
+def _around_square(task: tuple) -> tuple[np.ndarray, np.ndarray, int]:
+    """Read the surface around some points: their rows, results, and the number of
+    points near a place without data."""
+    series, rows, x, y, altitude, covered, distance, compute = task
+    x, y = x[rows], y[rows]
+    bounds = (x.min(), y.min(), x.max(), y.max())
+    image = series.read(bounds, margin=distance + series.grid.resolution)
+    altitudes = np.where(image.valid, image.data[0], -np.inf).astype("float32")
+    left, top = image.origin
+    row = (top - y) / image.resolution
+    col = (x - left) / image.resolution
+    surface = _terrain.Surface(altitudes)
+    missing = 0
+    if not image.valid.all():
+        # distance to the nearest pixel without data, on squares
+        lost_row, lost_col = np.nonzero(_any_missing(image.valid))
+        lost = shapely.STRtree(shapely.points(lost_col + 0.5, lost_row + 0.5))
+        near = shapely.points(col / _LOST, row / _LOST)
+        reach = distance / image.resolution / _LOST
+        missing = len(np.unique(lost.query(near, "dwithin", distance=reach)[0]))
+    around = _Around(
+        surface,
+        row.astype("float32"),
+        col.astype("float32"),
+        altitude[rows].astype("float32"),
+        covered[rows],
+        distance,
+        image.resolution,
+        north(series.crs, float(np.mean(bounds[::2])), float(np.mean(bounds[1::2]))),
+    )
+    return rows, compute(around), missing
+
+
+# side of the squares used to find the places without data, in pixels
+_LOST = 32
+
+
+def _any_missing(valid: np.ndarray) -> np.ndarray:
+    height, width = valid.shape
+    lost = ~np.pad(valid, ((0, -height % _LOST), (0, -width % _LOST)), mode="edge")
+    return lost.reshape(-(-height // _LOST), _LOST, -1, _LOST).any(axis=(1, 3))
+
+
+def _table(values: np.ndarray, names: list, index: pd.Index) -> pd.DataFrame:
+    """Table of floats, empty where they are NaN."""
+    return pd.DataFrame(
+        {
+            name: pd.array(
+                pa.array(column.astype("float32"), from_pandas=True),
+                dtype=pd.ArrowDtype(pa.float32()),
+            )
+            for name, column in zip(names, values.T, strict=True)
+        },
+        index=index,
+        columns=names,
+    )

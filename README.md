@@ -100,6 +100,47 @@ for group in series.groups(streets):
         ...
 ```
 
+## Shade and sky
+
+On a surface model (a single band: the altitude of the ground, the buildings and the
+trees), the obstacles around points:
+
+```python
+surface = rh.RasterSeries.from_folder("surface")
+ground = rh.RasterSeries.from_folder("ground")  # altitude of the points
+
+day = pd.date_range("2026-06-21 05:00", "2026-06-21 22:00", freq="30min", tz="Europe/Paris")
+sun = surface.sunlight(points, day, ground=ground)  # True in the sun, a column by time
+sun.sum(axis=1) / 2  # hours of sun
+
+surface.sky_view(points, ground=ground)  # sky view factor, from 0 to 1
+surface.horizon(points, [0, 90, 180, 270], ground=ground)  # angles, in degrees
+rh.sun_position(day, longitude=5.4, latitude=43.3)
+```
+
+An image is made of points too:
+
+```python
+image = ground.read(polygon, factor=2)
+pixels = image.to_geodataframe()
+sky = surface.sky_view(pixels, ground=ground)
+
+table = pixels.get_coordinates().assign(sky=sky)
+rh.Raster.from_frame(table, pixels.crs, image.resolution).to_tiff("sky.tif")
+```
+
+- The trees are opaque, also in winter, and the space under a bridge is full. With
+  `ground`, a point under a tree, a bridge or a roof is in the shade and does not see
+  the sky; without it, the points are on the surface.
+- `distance` is the farthest obstacle: 200 m for `sky_view`, 500 m for `horizon` and
+  1 km for `sunlight`. The time grows slowly with it, but not the memory: each thread
+  reads the surface up to this distance around its points. The distant relief is not
+  seen.
+- The surface is read at each pixel near a point, then at longer and longer steps: an
+  obstacle thinner than 5 % of its distance can be missed.
+- Where the surface is missing, nothing hides the sun: the number of points concerned
+  is in the log.
+
 ## Index
 
 ```python

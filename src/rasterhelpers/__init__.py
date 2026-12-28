@@ -7,8 +7,9 @@ from .group import Group
 from .logs import LOGGER, report
 from .raster import Raster
 from .series import RasterSeries
+from .sun import sun_position
 
-__all__ = ["Grid", "Group", "Raster", "RasterSeries", "report"]
+__all__ = ["Grid", "Group", "Raster", "RasterSeries", "report", "sun_position"]
 
 # a library only adds a NullHandler: the application chooses where the log goes
 logging.getLogger(LOGGER).addHandler(logging.NullHandler())
