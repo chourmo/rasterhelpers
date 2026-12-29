@@ -342,7 +342,7 @@ def test_json(tmp_path, brightest):
         repr(read)
         == "Model('brightest.onnx', classes=['é', None, 'c'], resolution=0.2)"
     )
-    assert "session" not in vars(pickle.loads(pickle.dumps(read)))
+    assert "_engine" not in vars(pickle.loads(pickle.dumps(read)))
 
 
 def test_size(tmp_path, brightest):
@@ -363,6 +363,13 @@ def test_size(tmp_path, brightest):
 def test_model_arguments(wrong):
     with pytest.raises(ValueError):
         rh.Model(**({"path": "m.onnx", "classes": ["a"], "resolution": 1} | wrong))
+
+
+def test_device_and_providers():
+    with pytest.raises(ValueError, match="use device"):
+        rh.Model("m.pt2", ["a"], 1, providers=["CPUExecutionProvider"])
+    with pytest.raises(ValueError, match="use providers"):
+        rh.Model("m.onnx", ["a"], 1, device="mps")
 
 
 def test_integer_model(tmp_path, folder):

@@ -22,6 +22,7 @@ dependencies = [
 [project.optional-dependencies]
 plot = ["matplotlib"]
 models = ["onnxruntime>=1.22"]
+torch = ["torch>=2.9"]
 
 [build-system]
 build-backend = "hatchling.build"
@@ -79,8 +80,13 @@ onnx = "*"
 [tool.pixi.feature.oldest.pypi-dependencies]
 rasterhelpers = { path = ".", editable = true }
 
+# the .pt2 models, apart: PyTorch is large
+[tool.pixi.feature.torch.dependencies]
+pytorch = ">=2.9"
+
 [tool.pixi.environments]
 oldest = { features = ["oldest"], no-default-feature = true }
+torch = ["torch"]
 
 # pixi-build-python does not read [project].dependencies: the conda package
 # gets its dependencies from here. Lower bounds are the oldest supported versions,

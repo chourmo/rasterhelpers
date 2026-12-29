@@ -146,7 +146,8 @@ rh.Raster.from_frame(table, pixels.crs, image.resolution).to_tiff("sky.tif")
 ## Models
 
 A model in the ONNX format, applied to an area much larger than its images. It needs
-`onnxruntime` (`pixi add onnxruntime`), which is not installed with the package.
+`onnxruntime` (`pixi add onnxruntime`), which is not installed with the package. A
+model can also be a PyTorch file, see below.
 
 ```python
 cars = rh.Model("cars.onnx", ["car"], resolution=0.1, std=255)
@@ -184,6 +185,31 @@ cover = rh.RasterSeries.from_folder("land_cover/", bands=["class"])  # later
   `providers=["CPUExecutionProvider"]`.
 - The models are not in the package: check their licence, and that of their training
   data.
+
+### PyTorch
+
+A `.pt2` file, written by `torch.export.save`, is computed by PyTorch (`pixi add
+pytorch`, 2.9 or later). It is used as an ONNX file, and is worth a try when
+onnxruntime does not use the graphics card well, as for transformers on a Mac:
+
+```python
+land = rh.Model("land_cover.pt2", classes, resolution=0.2, mean=mean, std=std)
+```
+
+- `device` is where it is computed: by default `"cuda"` (NVIDIA cards, on Windows and
+  Linux), else `"mps"` (Mac), else `"cpu"`. Any other device of PyTorch can be given,
+  such as `"xpu"` for the Intel cards, but was not tested.
+- For CUDA, check that the environment has a build of PyTorch with it:
+  `torch.cuda.is_available()`.
+- Export the model with a free number of images: those of the threads (`workers`) are
+  then computed together, which is faster on a graphics card.
+
+```python
+images = torch.zeros(2, 3, 512, 512)
+free = ({0: torch.export.Dim("batch", min=1, max=64)},)
+program = torch.export.export(module.eval(), (images,), dynamic_shapes=free)
+torch.export.save(program, "land_cover.pt2")
+```
 
 For another use, `series.windows(area, size=512, overlap=128, factor=4)` gives the
 square windows, for `map` or `groups` with the same `factor`.
