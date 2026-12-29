@@ -66,6 +66,9 @@ jobs:
         os: [ubuntu-latest]
         environment: [default, oldest]
         include:
+          # the models of PyTorch, on the processor
+          - os: ubuntu-latest
+            environment: torch
           - os: macos-latest
             environment: default
           - os: windows-latest

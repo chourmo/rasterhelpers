@@ -8,6 +8,8 @@ Changes of rasterhelpers, by version. Versions are published on the
 - `RasterSeries.segment_to_folder`: the classes of `segment` for an area of any size,
   written in a folder of tiles that `RasterSeries` reads. Called again after an
   interruption, it only computes the missing tiles.
+- `Model` takes the PyTorch files of `torch.export.save` (`.pt2`) too, with PyTorch
+  (optional): `device` is the graphics card (CUDA, or MPS on a Mac) or the processor.
 
 ## 0.4.0 (2026-12-28)
 

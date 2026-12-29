@@ -1,4 +1,4 @@
-"""Models in the ONNX format, applied to windows of a series."""
+"""Models in the ONNX or PyTorch format, applied to windows of a series."""
 
 import json
 import os
@@ -11,19 +11,9 @@ from typing import Any, Self
 import numpy as np
 import shapely
 
+from ._engine import OnnxEngine, TorchEngine
 from .raster import Raster
 
-# used when they are available, the fastest first; the processor works everywhere
-_PROVIDERS = [
-    ("CUDAExecutionProvider", {}),
-    # the default format of CoreML computes a part of the model on the processor, and
-    # the neural engine was slower than the GPU
-    (
-        "CoreMLExecutionProvider",
-        {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"},
-    ),
-    ("CPUExecutionProvider", {}),
-]
 # two boxes are the same object when they share this part of the smaller one
 _SAME = 0.5
 # an object can be seen at slightly different places in two windows, in pixels
@@ -32,15 +22,18 @@ _SHIFT = 2
 
 @dataclass(frozen=True, eq=False, repr=False)
 class Model:
-    """A model in an ONNX file, and what is needed to use it.
+    """A model in an ONNX or PyTorch file, and what is needed to use it.
 
     Used by ``RasterSeries.segment`` and ``RasterSeries.detect``. Needs the
-    onnxruntime package. The file is opened at the first use.
+    onnxruntime package, or PyTorch for a ``.pt2`` file. The file is opened at the
+    first use.
 
     Parameters
     ----------
     path : str or pathlib.Path
-        ONNX file, with an input of shape (1, bands, rows, columns).
+        ONNX file, or ``.pt2`` file of ``torch.export.save``, with an input of shape
+        (1, bands, rows, columns). In a ``.pt2`` file, the number of images may be
+        free: they are then computed together, up to one by thread (``workers``).
     classes : list of str or None
         Name of each class, in the order of the model, None for a class which is not
         used.
@@ -55,7 +48,11 @@ class Model:
         How to compute, as in ``onnxruntime.InferenceSession``. By default the
         graphics card (CUDA, or CoreML on a Mac) when onnxruntime can use it, then the
         processor. It is not always faster: compare with
-        ``["CPUExecutionProvider"]``.
+        ``["CPUExecutionProvider"]``. For an ONNX file only.
+    device : str, optional
+        Where PyTorch computes: ``"cuda"``, ``"mps"`` (the graphics card of a Mac) or
+        ``"cpu"``. By default the first one which is available. For a ``.pt2`` file
+        only.
 
     Examples
     --------
@@ -71,6 +68,7 @@ class Model:
     std: float | Sequence[float] = 1.0
     size: int | None = None
     providers: list | None = None
+    device: str | None = None
 
     def __post_init__(self) -> None:
         # the dataclass is frozen
@@ -83,6 +81,10 @@ class Model:
             raise ValueError(f"resolution must be positive, not {self.resolution}")
         if not np.all(np.asarray(self.std) > 0):
             raise ValueError(f"std must be positive, not {self.std}")
+        if self._is_torch and self.providers is not None:
+            raise ValueError("providers are for the ONNX files: use device")
+        if not self._is_torch and self.device is not None:
+            raise ValueError("device is for the .pt2 files: use providers")
 
     def __repr__(self) -> str:
         return (
@@ -92,27 +94,32 @@ class Model:
 
     def __getstate__(self) -> dict[str, Any]:
         # a session cannot be sent to another process
-        return {k: v for k, v in self.__dict__.items() if k != "session"}
+        return {k: v for k, v in self.__dict__.items() if k != "_engine"}
 
     @classmethod
-    def from_json(cls, path: str | Path, providers: list | None = None) -> Self:
+    def from_json(
+        cls,
+        path: str | Path,
+        providers: list | None = None,
+        device: str | None = None,
+    ) -> Self:
         """Read the description of a model, written by ``to_json``.
 
         Parameters
         ----------
         path : str or pathlib.Path
             JSON file.
-        providers : list, optional
-            See ``Model``; not in the file, since it depends on the computer.
+        providers, device
+            See ``Model``; not in the file, since they depend on the computer.
         """
         path = Path(path)
         values = json.loads(path.read_text(encoding="utf-8"))
         file = os.path.normpath(path.parent / values.pop("path"))
-        return cls(file, **values, providers=providers)
+        return cls(file, **values, providers=providers, device=device)
 
     def to_json(self, path: str | Path) -> None:
         """Write the description of the model: classes, resolution, mean, std, size
-        and the path of the ONNX file, relative to the JSON file."""
+        and the path of the file of the model, relative to the JSON file."""
         path = Path(path)
         file = Path(os.path.abspath(self.path))
         try:
@@ -130,37 +137,26 @@ class Model:
         text = json.dumps(values, indent=2, ensure_ascii=False)
         path.write_text(text + "\n", encoding="utf-8")
 
+    @property
+    def _is_torch(self) -> bool:
+        return Path(self.path).suffix == ".pt2"
+
     @cached_property
+    def _engine(self) -> OnnxEngine | TorchEngine:
+        if self._is_torch:
+            return TorchEngine(self.path, self.device)
+        return OnnxEngine(self.path, self.providers)
+
+    @property
     def session(self):
-        """The ``onnxruntime.InferenceSession``, opened at the first use."""
-        try:
-            import onnxruntime
-        except ImportError as error:
-            raise ImportError(
-                "the models need onnxruntime: pixi add onnxruntime"
-            ) from error
-        providers = self.providers
-        if providers is None:
-            known = onnxruntime.get_available_providers()
-            providers = [p for p in _PROVIDERS if p[0] in known]
-        options = onnxruntime.SessionOptions()
-        # errors only: a warning is written for each part left to the processor
-        options.log_severity_level = 3
-        session = onnxruntime.InferenceSession(
-            self.path, sess_options=options, providers=providers
-        )
-        shape = session.get_inputs()[0].shape
-        if len(session.get_inputs()) != 1 or len(shape) != 4:
-            raise ValueError(
-                f"{Path(self.path).name} does not take a single image of shape "
-                f"(1, bands, rows, columns), but {shape}"
-            )
-        return session
+        """The ``onnxruntime.InferenceSession``, or the PyTorch module, opened at the
+        first use."""
+        return self._engine.session
 
     @property
     def image_size(self) -> int:
         """Side of the images of the model, in pixels."""
-        *_, rows, cols = self.session.get_inputs()[0].shape
+        *_, rows, cols = self._engine.shape
         if not isinstance(rows, int) or not isinstance(cols, int):
             if self.size is None:
                 raise ValueError("the model accepts several sizes: set size")
@@ -173,13 +169,11 @@ class Model:
 
     def scores(self, image: Raster) -> np.ndarray:
         """First output of the model for an image, without its first dimension."""
-        put = self.session.get_inputs()[0]
-        if isinstance(put.shape[1], int) and put.shape[1] != len(image.bands):
+        bands, dtype = self._engine.shape[1], self._engine.dtype
+        if isinstance(bands, int) and bands != len(image.bands):
             raise ValueError(
-                f"the model needs {put.shape[1]} bands, the image has {image.bands}"
+                f"the model needs {bands} bands, the image has {image.bands}"
             )
-        kind = put.type.removeprefix("tensor(").removesuffix(")")
-        dtype = {"float": "float32", "float16": "float16"}.get(kind, kind)
         mean, std = (
             np.asarray(value, dtype="float32").reshape(-1, 1, 1)
             for value in (self.mean, self.std)
@@ -189,7 +183,7 @@ class Model:
             if np.dtype(dtype).kind != "f":
                 raise ValueError(f"mean and std cannot be used: the model gets {dtype}")
             pixels = (pixels.astype("float32") - mean) / std
-        return self.session.run(None, {put.name: pixels[None].astype(dtype)})[0][0]
+        return self._engine.run(pixels.astype(dtype))
 
     # --- a window, for the series -----------------------------------------
 
