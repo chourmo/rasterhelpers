@@ -3,7 +3,7 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
-## Not released
+## 0.5.0 (2026-12-29)
 
 - `RasterSeries.segment_to_folder`: the classes of `segment` for an area of any size,
   written in a folder of tiles that `RasterSeries` reads. Called again after an
