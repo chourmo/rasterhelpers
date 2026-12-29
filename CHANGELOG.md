@@ -3,6 +3,12 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## Not released
+
+- `RasterSeries.segment_to_folder`: the classes of `segment` for an area of any size,
+  written in a folder of tiles that `RasterSeries` reads. Called again after an
+  interruption, it only computes the missing tiles.
+
 ## 0.4.0 (2026-12-28)
 
 - Models in the ONNX format, with onnxruntime (optional): `Model` keeps the classes,

@@ -176,6 +176,86 @@ def test_segment_errors(series, brightest):
         series.detect(model, area, overlap=8)
 
 
+# --- segment to a folder ----------------------------------------------------
+
+
+AREAS = {
+    "bounds": (LEFT + 11, TOP - 170, LEFT + 260, TOP - 7),
+    "polygon": shapely.Point(LEFT + 120, TOP - 90).buffer(70),
+    # beside the edge of a tile of 100 pixels, and two far parts
+    "parts": shapely.MultiPolygon(
+        [
+            shapely.box(LEFT + 50, TOP - 30, LEFT + 80, TOP - 10),
+            shapely.box(LEFT + 130, TOP - 120, LEFT + 150, TOP - 100),
+        ]
+    ),
+}
+
+
+@pytest.mark.parametrize("factor", [1, 2])
+@pytest.mark.parametrize("name", AREAS)
+def test_segment_to_folder(tmp_path, series, brightest, factor, name):
+    model = rh.Model(brightest, ["a", None, "c"], RESOLUTION * factor)
+    area = AREAS[name]
+    folder = tmp_path / "new" / "cover"
+    cover = series.segment_to_folder(model, folder, area, overlap=8, tile_size=100)
+    assert cover.bands == ["class"] and cover.dtype == "uint8"
+    assert cover.grid.resolution == RESOLUTION * factor
+    # the same as segment, on both sides of the edges of the tiles
+    once = series.segment(model, area, overlap=8)
+    read = cover.read(area)
+    assert read.origin == once.origin
+    assert (read.valid == once.valid).all() and once.valid.any()
+    assert (read["class"] == once["class"])[once.valid].all()
+    # the tiles without anything of the area are not written
+    boxes = cover.tiles.geometry
+    assert boxes.intersects(shapely.box(*area) if name == "bounds" else area).all()
+    assert not list(folder.glob("*.part"))
+
+
+def test_segment_to_folder_goes_on(tmp_path, series, brightest, monkeypatch):
+    model = rh.Model(brightest, ["a", "b", "c"], RESOLUTION)
+    area = (LEFT, TOP - 100, LEFT + 100, TOP)
+    options = {"overlap": 8, "tile_size": 100}
+    whole = series.segment_to_folder(model, tmp_path / "a", area, **options)
+    paths = sorted((tmp_path / "a").glob("*.tif"))
+    assert len(paths) == 4
+    expected = whole.read(area)
+    paths[1].unlink()
+    calls = []
+    segment = rh.RasterSeries.segment
+    monkeypatch.setattr(
+        rh.RasterSeries,
+        "segment",
+        lambda *args: calls.append(args[2]) or segment(*args),
+    )
+    again = series.segment_to_folder(model, tmp_path / "a", area, **options)
+    assert len(calls) == 1 and again.read(area).equals(expected)
+    # not the tiles of another call
+    with pytest.raises(ValueError, match="another call .area."):
+        other = (LEFT, TOP - 100, LEFT + 90, TOP)
+        series.segment_to_folder(model, tmp_path / "a", other, **options)
+    with pytest.raises(ValueError, match="another call .classes."):
+        named = rh.Model(brightest, ["a", "b", "d"], RESOLUTION)
+        series.segment_to_folder(named, tmp_path / "a", area, **options)
+    (tmp_path / "a" / "segment.json").unlink()
+    with pytest.raises(ValueError, match="without segment.json"):
+        series.segment_to_folder(model, tmp_path / "a", area, **options)
+
+
+def test_segment_to_folder_errors(tmp_path, series, brightest):
+    model = rh.Model(brightest, ["a", "b", "c"], RESOLUTION)
+    far = (LEFT + 1000, TOP - 1050, LEFT + 1050, TOP - 1000)
+    with pytest.raises(ValueError, match="no data"):
+        series.segment_to_folder(model, tmp_path / "far", far, overlap=8)
+    with pytest.raises(ValueError, match="tile_size"):
+        series.segment_to_folder(model, tmp_path / "t", far, tile_size=0)
+    many = rh.Model(brightest, [str(i) for i in range(256)], RESOLUTION)
+    with pytest.raises(ValueError, match="255 classes"):
+        series.segment_to_folder(many, tmp_path / "m", far)
+    assert not (tmp_path / "t").exists() and not (tmp_path / "m").exists()
+
+
 # --- detect ---------------------------------------------------------------
 
 

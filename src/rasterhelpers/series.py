@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import math
@@ -21,7 +22,7 @@ import shapely
 
 from . import _plan, _reader, _stats, _terrain
 from ._pixels import inside, reduce
-from .grid import Bounds, Grid, check_margin, polygon_area
+from .grid import Bounds, Grid, check_margin, crs_name, polygon_area
 from .group import Group, make_images, map_group, polygon_windows, zonal_group
 from .model import Model, unique
 from .raster import Raster
@@ -38,6 +39,8 @@ _COLUMNS = ["tile_x", "tile_y", "path", "geometry"]
 _TOLERANCE = 0.01
 # largest image of the surface around points, in pixels
 _MAX_SURFACE = 100_000_000
+# pixel without data in the files of segment_to_folder
+_NO_CLASS = 255
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -765,6 +768,124 @@ class RasterSeries:
             valid &= inside(polygon, (left, top), resolution, valid.shape)
         return Raster(codes, valid, self.crs, (left, top), resolution, ["class"])
 
+    def segment_to_folder(
+        self,
+        model: Model,
+        folder: str | Path,
+        area,
+        bands: list[str] | None = None,
+        overlap: int = 128,
+        tile_size: int = 5000,
+        workers: int = 4,
+    ) -> Self:
+        """Class of each pixel of an area of any size, written in a folder of tiles.
+
+        The same classes as ``segment``, computed once and read as many times as
+        needed, as any other series. A tile is written when it is complete: called
+        again after an interruption, only the missing tiles are computed.
+
+        Parameters
+        ----------
+        model : Model
+            See ``segment``, with 255 classes or less.
+        folder : str or pathlib.Path
+            Created if needed. It also gets ``segment.json``: the classes and the
+            arguments of the call. It must be the same call to go on in a folder.
+        area : tuple, shapely polygon, GeoSeries or GeoDataFrame
+            As in ``segment``. The pixels out of it have no data, and are not
+            computed far from it: give the surroundings of the streets rather than
+            the bounds of a city.
+        bands, overlap, workers
+            See ``segment``.
+        tile_size : int, default 5000
+            Side of the tiles, in pixels of the model.
+
+        Returns
+        -------
+        RasterSeries
+            With a band ``class`` of type ``uint8``: positions in ``model.classes``.
+            255 is the value without data in the files.
+
+        Raises
+        ------
+        ValueError
+            If the folder has the tiles of another call, or if the area has no data.
+        """
+        if tile_size != int(tile_size) or tile_size < 1:
+            raise ValueError(f"tile_size is a number of pixels, not {tile_size}")
+        if len(model.classes) > _NO_CLASS:
+            raise ValueError(f"a model has {_NO_CLASS} classes or less")
+        names, _ = self._select(bands)
+        size = int(tile_size)
+        factor = self._model_factor(model)
+        polygon, bounds = polygon_area(area, self.crs)
+        shape = shapely.box(*bounds) if polygon is None else polygon
+        call = {
+            "model": Path(model.path).name,
+            "classes": model.classes,
+            "mean": np.asarray(model.mean, dtype="float64").tolist(),
+            "std": np.asarray(model.std, dtype="float64").tolist(),
+            "bands": names,
+            "overlap": int(overlap),
+            "tile_size": size,
+            "resolution": self.grid.resolution * factor,
+            "origin": list(self.grid.origin),
+            "crs": crs_name(self.crs),
+            "area": hashlib.sha256(shapely.normalize(shape).wkb).hexdigest(),
+        }
+        folder = Path(folder)
+        _check_call(folder, call)
+
+        side = size * factor * self.grid.resolution
+        row, col, height, width = self.grid._window(bounds, 0, size * factor)
+        rows, cols = np.meshgrid(
+            np.arange(row, row + height, size * factor),
+            np.arange(col, col + width, size * factor),
+            indexing="ij",
+        )
+        left = self.grid.origin[0] + cols.ravel() * self.grid.resolution
+        top = self.grid.origin[1] - rows.ravel() * self.grid.resolution
+        boxes = shapely.box(left, top - side, left + side, top)
+        # of a polygon, the part in each tile: a tile it only touches has no area
+        parts = shapely.intersection(boxes, shape)
+        kept = np.flatnonzero(shapely.area(parts) > 0)
+        logger.info("segment_to_folder: %d tiles in the area", len(kept))
+        written = 0
+        for number, i in enumerate(kept, start=1):
+            path = folder / f"class_{left[i]:.10g}_{top[i]:.10g}.tif"
+            if path.exists():
+                written += 1
+                continue
+            part = parts[i]
+            if polygon is None:
+                part = part.bounds
+            elif part.geom_type == "GeometryCollection":
+                # a side of the polygon along the edge of the tile
+                pieces = shapely.get_parts(part)
+                part = shapely.union_all(pieces[shapely.area(pieces) > 0])
+            found = self.segment(model, part, bands, overlap, None, workers)
+            if not found.valid.any():
+                logger.info("%s: no data (%d of %d)", path.name, number, len(kept))
+                continue
+            y = round((top[i] - found.origin[1]) / found.resolution)
+            x = round((found.origin[0] - left[i]) / found.resolution)
+            place = slice(y, y + found.shape[0]), slice(x, x + found.shape[1])
+            codes = np.zeros((1, size, size), dtype="uint8")
+            valid = np.zeros((size, size), dtype=bool)
+            codes[0][place], valid[place] = found.data[0], found.valid
+            tile = Raster(
+                codes, valid, self.crs, (left[i], top[i]), found.resolution, ["class"]
+            )
+            # an interrupted tile keeps another name
+            partial = path.with_suffix(".part")
+            tile.to_tiff(partial, nodata=_NO_CLASS)
+            partial.replace(path)
+            written += 1
+            logger.info("%s written (%d of %d)", path.name, number, len(kept))
+        if not written:
+            raise ValueError("the area has no data")
+        return type(self).from_folder(folder, "class_*.tif", ["class"])
+
     def detect(
         self,
         model: Model,
@@ -828,8 +949,8 @@ class RasterSeries:
             crs=self.crs,
         )
 
-    def _model_windows(self, model: Model, area, overlap: int) -> tuple:
-        """Factor of the average and windows of a model."""
+    def _model_factor(self, model: Model) -> int:
+        """Factor of the average of a model."""
         factor = round(model.resolution / self.grid.resolution)
         if factor < 1 or not math.isclose(
             factor * self.grid.resolution, model.resolution, rel_tol=0.05
@@ -838,6 +959,11 @@ class RasterSeries:
                 f"the model needs pixels of {model.resolution}, a multiple of those "
                 f"of the series ({self.grid.resolution})"
             )
+        return factor
+
+    def _model_windows(self, model: Model, area, overlap: int) -> tuple:
+        """Factor of the average and windows of a model."""
+        factor = self._model_factor(model)
         return factor, self.windows(area, model.image_size, overlap, factor)
 
     def _on_windows(self, windows, function, bands, factor, workers) -> list:
@@ -1233,6 +1359,25 @@ def _check_same(files: list[_reader.TiffFile], name: str, value) -> None:
                 f"{Path(file.path).name} does not have the {name} of the other "
                 f"files: {found}, not {expected}"
             )
+
+
+def _check_call(folder: Path, call: dict[str, Any]) -> None:
+    """Keep the arguments of segment_to_folder, or compare them with those kept."""
+    path = folder / "segment.json"
+    if path.exists():
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        other = [name for name in call if kept.get(name) != call[name]]
+        if other:
+            raise ValueError(
+                f"{folder} has the tiles of another call ({', '.join(other)}): "
+                "use another folder"
+            )
+        return
+    if folder.is_dir() and any(folder.glob("class_*.tif")):
+        raise ValueError(f"{folder} has tiles without {path.name}: use another folder")
+    folder.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(call, indent=2, ensure_ascii=False)
+    path.write_text(text + "\n", encoding="utf-8")
 
 
 def _relative(path: str, folder: Path) -> str:
