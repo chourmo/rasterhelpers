@@ -166,6 +166,14 @@ land.to_json("land_cover.json")  # the description, next to the model
 land = rh.Model.from_json("land_cover.json")
 ```
 
+For a city, write the classes once in a folder of tiles, then read them as any other
+series. After an interruption, the same call only computes the missing tiles:
+
+```python
+cover = series.segment_to_folder(land, "land_cover/", streets.buffer(30).union_all())
+cover = rh.RasterSeries.from_folder("land_cover/", bands=["class"])  # later
+```
+
 - The classes, the resolution, `mean` and `std` are in the documentation of a model. A
   wrong value gives no error, but a bad result.
 - `segment` needs a score by class and pixel, `detect` the output of a YOLO model with
