@@ -20,9 +20,16 @@ import pyarrow.parquet as pq
 import pyproj
 import shapely
 
-from . import _plan, _reader, _stats, _terrain
+from . import _layout, _plan, _reader, _stats, _terrain
 from ._pixels import inside, reduce
-from .grid import Bounds, Grid, check_margin, crs_name, polygon_area
+from .grid import (
+    Bounds,
+    Grid,
+    buffered_area,
+    check_margin,
+    crs_name,
+    polygon_area,
+)
 from .group import Group, make_images, map_group, polygon_windows, zonal_group
 from .model import Model, unique
 from .raster import Raster
@@ -631,7 +638,13 @@ class RasterSeries:
     # --- windows and models ---------------------------------------------
 
     def windows(
-        self, area, size: int, overlap: int = 0, factor: int = 1
+        self,
+        area,
+        size: int,
+        overlap: int = 0,
+        factor: int = 1,
+        layout: str = "grid",
+        buffer: float = 0,
     ) -> gpd.GeoDataFrame:
         """Square windows which cover an area, for computations on images of a fixed
         size.
@@ -649,14 +662,24 @@ class RasterSeries:
             Pixels shared by two neighbor windows, an even number.
         factor : int, default 1
             As in ``read``.
+        layout : str, default "grid"
+            ``"grid"``: the windows are the same for all the areas; those whose core
+            is out of the area are left out. ``"bands"``: fewer windows for a long or
+            scattered area, such as the surroundings of streets. They are in bands,
+            each one placed where the area begins; they change with the area.
+        buffer : float, default 0
+            Distance added around the area, in the unit of the CRS of the series. The
+            geometries may then be lines or points.
 
         Returns
         -------
         geopandas.GeoDataFrame
             The windows, and in ``core`` the same squares without half of the overlap:
-            the cores cover the area once. The windows are the same for all the areas;
-            those whose core is out of the area are left out.
+            the cores cover the area once, though in bands some may share a few pixels
+            when ``size - overlap`` has few divisors.
         """
+        if layout not in ("grid", "bands"):
+            raise ValueError(f'layout is "grid" or "bands", not {layout!r}')
         factor = _check_factor(factor)
         if size != int(size) or size < 1:
             raise ValueError(f"size is a number of pixels, not {size}")
@@ -664,18 +687,30 @@ class RasterSeries:
             raise ValueError(
                 f"overlap is an even number of pixels, less than size, not {overlap}"
             )
-        polygon, bounds = polygon_area(area, self.crs)
+        polygon, bounds = buffered_area(area, self.crs, buffer)
         row, col, height, width = (
             value // factor for value in self.grid._window(bounds, 0, factor)
         )
         step = int(size - overlap)
-        rows, cols = np.meshgrid(
-            np.arange(row // step, (row + height - 1) // step + 1),
-            np.arange(col // step, (col + width - 1) // step + 1),
-            indexing="ij",
-        )
-        rows, cols = rows.ravel() * step, cols.ravel() * step
         resolution = self.grid.resolution * factor
+        if layout == "bands":
+            cell = _layout.cell_size(step)
+            shape = -(-height // cell), -(-width // cell)
+            if polygon is None:
+                cells = np.ones(shape, dtype=bool)
+            else:
+                x, y = self.grid.origin
+                corner = x + col * resolution, y - row * resolution
+                cells = _layout.touched_cells(polygon, corner, cell * resolution, shape)
+            rows, cols = _layout.bands(cells, step // cell)
+            rows, cols = row + rows * cell, col + cols * cell
+        else:
+            rows, cols = np.meshgrid(
+                np.arange(row // step, (row + height - 1) // step + 1),
+                np.arange(col // step, (col + width - 1) // step + 1),
+                indexing="ij",
+            )
+            rows, cols = rows.ravel() * step, cols.ravel() * step
 
         def squares(border: int) -> np.ndarray:
             x, y = self.grid.origin
@@ -692,7 +727,7 @@ class RasterSeries:
             geometry=squares(int(overlap) // 2),
             crs=self.crs,
         )
-        if polygon is not None:
+        if polygon is not None and layout == "grid":
             shapely.prepare(polygon)
             windows = windows[shapely.intersects(polygon, core)]
         return windows.reset_index(drop=True)
@@ -705,6 +740,7 @@ class RasterSeries:
         overlap: int = 128,
         max_pixels: int | None = 100_000_000,
         workers: int = 4,
+        layout: str = "grid",
     ) -> Raster:
         """Class of each pixel of an area, such as the land cover, with a model.
 
@@ -724,6 +760,9 @@ class RasterSeries:
             Largest number of pixels of the result, None for no limit.
         workers : int, default 4
             Number of threads, which read the images and use the model.
+        layout : str, default "grid"
+            Where the windows are, see ``windows``: ``"bands"`` for fewer windows
+            around streets.
 
         Returns
         -------
@@ -731,10 +770,10 @@ class RasterSeries:
             At the resolution of the model, with a band ``class`` of type ``uint8``:
             positions in ``model.classes``.
         """
-        factor, windows = self._model_windows(model, area, overlap)
+        factor = self._model_factor(model)
         polygon, bounds = polygon_area(area, self.crs)
-        row, col, height, width = self.grid._window(bounds, 0, factor)
-        height, width = height // factor, width // factor
+        window = self.grid._window(bounds, 0, factor)
+        height, width = window[2] // factor, window[3] // factor
         if max_pixels is not None and height * width > max_pixels:
             raise ValueError(
                 f"{width} x {height} pixels to compute, more than max_pixels "
@@ -742,23 +781,42 @@ class RasterSeries:
             )
         if len(model.classes) > 256:
             raise ValueError("a model has 256 classes or less")
+        windows = self._model_windows(model, area, overlap, layout)
+        found = self._codes(model, windows, bands, overlap, workers)
+        return self._cover(found.values(), polygon, window, factor)
+
+    def _codes(self, model, windows, bands, overlap, workers) -> dict[int, tuple]:
+        """Corner, classes and mask of the cores of windows, by position; without the
+        windows which have no data."""
+
+        def compute(image: Raster) -> tuple:
+            return model._codes(image, int(overlap) // 2)
+
+        factor = self._model_factor(model)
+        return self._on_windows(windows, compute, bands, factor, workers)
+
+    def _cover(
+        self,
+        parts: Iterable[tuple],
+        polygon: shapely.Geometry | None,
+        window: tuple[int, int, int, int],
+        factor: int,
+    ) -> Raster:
+        """Classes of a window of the grid, from the cores of _codes."""
+        row, col, height, width = window
+        height, width = height // factor, width // factor
         resolution = self.grid.resolution * factor
         left = self.grid.origin[0] + col * self.grid.resolution
         top = self.grid.origin[1] - row * self.grid.resolution
         codes = np.zeros((1, height, width), dtype="uint8")
         valid = np.zeros((height, width), dtype=bool)
 
-        def compute(image: Raster) -> tuple:
-            return model._codes(image, int(overlap) // 2)
-
-        for (x, y), found, known in self._on_windows(
-            windows, compute, bands, factor, workers
-        ):
+        for (x, y), found, known in parts:
             # of the core in the result
             first_row = round((top - y) / resolution)
             first_col = round((x - left) / resolution)
-            rows = slice(max(first_row, 0), first_row + found.shape[0])
-            cols = slice(max(first_col, 0), first_col + found.shape[1])
+            rows = slice(max(first_row, 0), max(first_row + found.shape[0], 0))
+            cols = slice(max(first_col, 0), max(first_col + found.shape[1], 0))
             target = codes[0, rows, cols]
             source = (
                 slice(rows.start - first_row, rows.start - first_row + target.shape[0]),
@@ -779,6 +837,7 @@ class RasterSeries:
         overlap: int = 128,
         tile_size: int = 5000,
         workers: int = 4,
+        layout: str = "grid",
     ) -> Self:
         """Class of each pixel of an area of any size, written in a folder of tiles.
 
@@ -797,7 +856,7 @@ class RasterSeries:
             As in ``segment``. The pixels out of it have no data, and are not
             computed far from it: give the surroundings of the streets rather than
             the bounds of a city.
-        bands, overlap, workers
+        bands, overlap, workers, layout
             See ``segment``.
         tile_size : int, default 5000
             Side of the tiles, in pixels of the model.
@@ -834,7 +893,10 @@ class RasterSeries:
             "origin": list(self.grid.origin),
             "crs": crs_name(self.crs),
             "area": hashlib.sha256(shapely.normalize(shape).wkb).hexdigest(),
+            "layout": layout,
         }
+        # placed on the whole area, not tile by tile: a window may be in two tiles
+        windows = self._model_windows(model, area, overlap, layout)
         folder = Path(folder)
         _check_call(folder, call)
 
@@ -852,20 +914,42 @@ class RasterSeries:
         parts = shapely.intersection(boxes, shape)
         kept = np.flatnonzero(shapely.area(parts) > 0)
         logger.info("segment_to_folder: %d tiles in the area", len(kept))
-        written = 0
-        for number, i in enumerate(kept, start=1):
-            path = folder / f"class_{left[i]:.10g}_{top[i]:.10g}.tif"
-            if path.exists():
-                written += 1
-                continue
+        paths = [folder / f"class_{left[i]:.10g}_{top[i]:.10g}.tif" for i in kept]
+        todo = [not path.exists() for path in paths]
+        # windows of the tiles to write; those which only touch a tile are not of it
+        gap = self.grid.resolution / 4
+        inner = shapely.box(left + gap, top - side + gap, left + side - gap, top - gap)
+        tree = shapely.STRtree(windows["core"].to_numpy())
+        needed = {
+            n: np.sort(tree.query(inner[i], predicate="intersects"))
+            for n, i in enumerate(kept)
+            if todo[n]
+        }
+        uses = np.zeros(len(windows), dtype="int64")
+        for positions in needed.values():
+            uses[positions] += 1
+        # classes of the windows which the next tiles need too
+        held: dict[int, tuple | None] = {}
+        written = len(paths) - len(needed)
+        for n, positions in needed.items():
+            i, path, number = kept[n], paths[n], n + 1
+            new = np.array([p for p in positions.tolist() if p not in held], dtype=int)
+            if len(new):
+                some = windows.iloc[new].reset_index(drop=True)
+                result = self._codes(model, some, bands, overlap, workers)
+                held |= {p: result.get(j) for j, p in enumerate(new.tolist())}
+            used = [held[p] for p in positions.tolist() if held[p] is not None]
+            uses[positions] -= 1
+            for p in positions[uses[positions] == 0].tolist():
+                del held[p]
             part = parts[i]
-            if polygon is None:
-                part = part.bounds
-            elif part.geom_type == "GeometryCollection":
+            if part.geom_type == "GeometryCollection":
                 # a side of the polygon along the edge of the tile
                 pieces = shapely.get_parts(part)
                 part = shapely.union_all(pieces[shapely.area(pieces) > 0])
-            found = self.segment(model, part, bands, overlap, None, workers)
+            window = self.grid._window(part.bounds, 0, factor)
+            inside_of = None if polygon is None else part
+            found = self._cover(used, inside_of, window, factor)
             if not found.valid.any():
                 logger.info("%s: no data (%d of %d)", path.name, number, len(kept))
                 continue
@@ -896,6 +980,7 @@ class RasterSeries:
         bands: list[str] | None = None,
         overlap: int = 64,
         workers: int = 4,
+        layout: str = "grid",
     ) -> gpd.GeoDataFrame:
         """Objects of an area, such as cars, with a model.
 
@@ -909,7 +994,7 @@ class RasterSeries:
             As in ``read``: the objects whose center is in the area.
         score : float, default 0.3
             Lowest score of an object, from 0 to 1.
-        bands, workers
+        bands, workers, layout
             As in ``segment``.
         overlap : int, default 64
             Pixels shared by two neighbor windows (see ``windows``): twice the size of
@@ -923,13 +1008,14 @@ class RasterSeries:
         """
         if not 0 <= score <= 1:
             raise ValueError(f"score is from 0 to 1, not {score}")
-        factor, windows = self._model_windows(model, area, overlap)
+        factor = self._model_factor(model)
+        windows = self._model_windows(model, area, overlap, layout)
 
         def compute(image: Raster) -> np.ndarray:
             return model._boxes(image, int(overlap) // 2, score)
 
         parts = self._on_windows(windows, compute, bands, factor, workers)
-        boxes = np.concatenate([np.empty((0, 6)), *parts])
+        boxes = np.concatenate([np.empty((0, 6)), *parts.values()])
         polygon, bounds = polygon_area(area, self.crs)
         polygon = shapely.box(*bounds) if polygon is None else polygon
         shapely.prepare(polygon)
@@ -963,18 +1049,19 @@ class RasterSeries:
             )
         return factor
 
-    def _model_windows(self, model: Model, area, overlap: int) -> tuple:
-        """Factor of the average and windows of a model."""
+    def _model_windows(
+        self, model: Model, area, overlap: int, layout: str
+    ) -> gpd.GeoDataFrame:
         factor = self._model_factor(model)
-        return factor, self.windows(area, model.image_size, overlap, factor)
+        return self.windows(area, model.image_size, overlap, factor, layout)
 
-    def _on_windows(self, windows, function, bands, factor, workers) -> list:
-        """Results of a function on the windows which have data."""
+    def _on_windows(self, windows, function, bands, factor, workers) -> dict[int, Any]:
+        """Results of a function on the windows which have data, by position."""
         side = round(windows.geometry.iloc[0].length / 4 / self.grid.resolution)
         groups = self.groups(windows, 0, bands, factor, max_pixels=side**2)
         tasks = [(group, function) for group in groups]
         found = [r for part in _plan.run(map_group, tasks, workers, None) for r in part]
-        results = [result for *_, called, result in found if called]
+        results = {position: result for position, _, called, result in found if called}
         logger.info(
             "model: %d windows, %d without data",
             len(windows),
@@ -1377,7 +1464,8 @@ def _check_call(folder: Path, call: dict[str, Any]) -> None:
     """Keep the arguments of segment_to_folder, or compare them with those kept."""
     path = folder / "segment.json"
     if path.exists():
-        kept = json.loads(path.read_text(encoding="utf-8"))
+        # the folders of the versions without layout
+        kept = {"layout": "grid"} | json.loads(path.read_text(encoding="utf-8"))
         other = [name for name in call if kept.get(name) != call[name]]
         if other:
             raise ValueError(

@@ -10,6 +10,11 @@ Changes of rasterhelpers, by version. Versions are published on the
   few levels at most from the mean of the pixels. The blocks which have pixels without
   data, the images with a nodata value and the other formats are read as before.
 - Pillow is now required.
+- `windows`, `segment`, `segment_to_folder` and `detect` have a `layout`: with
+  `"bands"`, the windows are moved along rows or columns to need fewer of them. The
+  default, `"grid"`, does not change.
+- `windows(buffer=)`: a distance added around the area.
+- `segment_to_folder` computes once a window shared by several tiles.
 
 ## 0.5.0 (2026-12-29)
 

@@ -60,9 +60,23 @@ def polygon_area(area, crs: pyproj.CRS) -> tuple[shapely.Geometry | None, Bounds
     return polygon, bounds
 
 
-def check_margin(margin: float) -> float:
+def buffered_area(
+    area, crs: pyproj.CRS, buffer: float
+) -> tuple[shapely.Geometry | None, Bounds]:
+    """The same as polygon_area, with a distance added around the area."""
+    buffer = check_margin(buffer, "buffer")
+    if not buffer:
+        return polygon_area(area, crs)
+    geometry, bounds = area_geometry(area, crs)
+    if geometry is None:
+        xmin, ymin, xmax, ymax = bounds
+        return None, (xmin - buffer, ymin - buffer, xmax + buffer, ymax + buffer)
+    return polygon_area(shapely.buffer(geometry, buffer), crs)
+
+
+def check_margin(margin: float, name: str = "margin") -> float:
     if not (math.isfinite(margin) and margin >= 0):
-        raise ValueError(f"margin must be positive or zero, not {margin}")
+        raise ValueError(f"{name} must be positive or zero, not {margin}")
     return float(margin)
 
 

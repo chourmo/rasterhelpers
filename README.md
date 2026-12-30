@@ -174,7 +174,8 @@ For a city, write the classes once in a folder of tiles, then read them as any o
 series. After an interruption, the same call only computes the missing tiles:
 
 ```python
-cover = series.segment_to_folder(land, "land_cover/", streets.buffer(30).union_all())
+area = streets.buffer(30)
+cover = series.segment_to_folder(land, "land_cover/", area, layout="bands")
 cover = rh.RasterSeries.from_folder("land_cover/", bands=["class"])  # later
 ```
 
@@ -182,7 +183,11 @@ cover = rh.RasterSeries.from_folder("land_cover/", bands=["class"])  # later
   wrong value gives no error, but a bad result.
 - `segment` needs a score by class and pixel, `detect` the output of a YOLO model with
   upright boxes (versions 5, 7 and 8).
-- The images overlap (`overlap`, in pixels), and only the core of each one is kept.
+- The images overlap (`overlap`, in pixels), and only the core of each one is kept. A
+  smaller `overlap` is faster, but the model sees less around the edges of the core:
+  compare on your images.
+- `layout="bands"` moves the images along rows or columns to need fewer of them than a
+  regular grid. It is worth it for a thin area, such as the streets of a city.
 - The graphics card is used when onnxruntime can (CUDA, or CoreML on a Mac), else the
   processor. It is not always faster, mostly for transformers: compare with
   `providers=["CPUExecutionProvider"]`.
@@ -215,7 +220,12 @@ torch.export.save(program, "land_cover.pt2")
 ```
 
 For another use, `series.windows(area, size=512, overlap=128, factor=4)` gives the
-square windows, for `map` or `groups` with the same `factor`.
+square windows, for `map` or `groups` with the same `factor`. `layout="bands"` places
+them as above, and `buffer=20` adds 20 m around the area:
+
+```python
+windows = series.windows(streets, size=512, overlap=64, layout="bands", buffer=20)
+```
 
 ## Index
 
