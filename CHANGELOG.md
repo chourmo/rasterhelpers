@@ -3,7 +3,7 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
-## Not released
+## 0.6.0 (2026-12-30)
 
 - `read`, `groups`, `map` and the models average the JPEG images while decoding them
   when `factor` is 2, 4 or 8: 4 to 8 times faster in our tests. The values change by a
