@@ -3,11 +3,13 @@ import pickle
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import pytest
 import shapely
 from conftest import CRS, ORIGIN, RESOLUTION, write_tiles
 
 import rasterhelpers as rh
+from rasterhelpers._layout import bands, cell_size, touched_cells
 from rasterhelpers.model import unique
 
 onnx = pytest.importorskip("onnx")
@@ -115,6 +117,76 @@ def test_windows_arguments(series, wrong):
         series.windows(series.bounds, **({"size": SIZE} | wrong))
 
 
+def test_windows_in_bands(series):
+    streets = gpd.GeoSeries(
+        [
+            shapely.LineString([(LEFT + 10, TOP - 20), (LEFT + 190, TOP - 35)]),
+            shapely.LineString([(LEFT + 60, TOP - 28), (LEFT + 75, TOP - 180)]),
+        ],
+        crs=CRS,
+    )
+    options = {"size": SIZE, "overlap": 8, "factor": 2, "buffer": 5}
+    grid = series.windows(streets, **options)
+    windows = series.windows(streets, **options, layout="bands")
+    again = series.windows(streets.buffer(5), SIZE, 8, 2, layout="bands")
+
+    assert len(windows) < len(grid)
+    assert abs(len(windows) - len(again)) <= 1
+    core = windows["core"]
+    area = streets.buffer(5).union_all()
+    assert area.difference(core.union_all()).area == pytest.approx(0, abs=1e-6)
+    # without overlaps, nor windows far from the streets
+    assert core.area.sum() == pytest.approx(core.union_all().area)
+    assert core.dwithin(area, 1e-6).all()
+    # on the pixels of the average
+    corner = core.bounds[["minx", "maxy"]].to_numpy() - (LEFT, TOP)
+    assert (corner % (2 * RESOLUTION) == 0).all()
+    assert (windows.geometry.area == (SIZE * 2 * RESOLUTION) ** 2).all()
+
+
+def test_windows_in_bands_of_bounds(series):
+    area = (LEFT + 3, TOP - 50, LEFT + 60, TOP - 20)
+    windows = series.windows(area, SIZE, 8, layout="bands")
+    # 114 x 60 pixels, cores of 24
+    assert len(windows) == 5 * 3
+    assert windows["core"].union_all().covers(shapely.box(*area))
+    wider = series.windows(area, SIZE, 8, buffer=10)
+    assert wider["core"].union_all().covers(shapely.box(*area).buffer(10))
+
+
+def test_touched_cells():
+    rng = np.random.default_rng(1)
+    parts = shapely.linestrings(rng.uniform(-1, 21, (12, 3, 2)))
+    polygon = shapely.union_all(shapely.buffer(parts, rng.uniform(0.02, 1, 12)))
+    polygon = polygon.difference(shapely.box(8, 8, 9.5, 11))
+    col, row = np.meshgrid(np.arange(40), np.arange(30))
+    boxes = shapely.box(
+        col * 0.5, 16 - (row + 1) * 0.5, (col + 1) * 0.5, 16 - row * 0.5
+    )
+    found = touched_cells(polygon, (0, 16), 0.5, (30, 40))
+    away = found & ~shapely.intersects(boxes, polygon)
+    # more than an edge
+    assert found[shapely.area(shapely.intersection(boxes, polygon)) > 1e-9].all()
+    # what is out of the grid is on its edge
+    assert not away[1:-1, 1:-1].any()
+
+
+def test_bands_cover_all_the_cells():
+    rng = np.random.default_rng(2)
+    for size in (1, 4, 7):
+        cells = rng.random((40, 55)) < 0.03
+        row, col = bands(cells, size)
+        count = np.zeros((40 + 2 * size, 55 + 2 * size), dtype=int)
+        for i, j in zip(row + size, col + size, strict=True):
+            count[i : i + size, j : j + size] += 1
+        assert count.max() == 1
+        assert (count[size : size + 40, size : size + 55][cells] == 1).all()
+        # not more squares than cells, nor than a grid
+        i, j = np.nonzero(cells)
+        assert len(row) <= len(np.unique(i // size * 100 + j // size))
+    assert [cell_size(step) for step in (448, 384, 24, 5)] == [28, 24, 1, 1]
+
+
 # --- segment --------------------------------------------------------------
 
 
@@ -192,17 +264,24 @@ AREAS = {
 }
 
 
+@pytest.mark.parametrize("layout", ["grid", "bands"])
 @pytest.mark.parametrize("factor", [1, 2])
 @pytest.mark.parametrize("name", AREAS)
-def test_segment_to_folder(tmp_path, series, brightest, factor, name):
+def test_segment_to_folder(tmp_path, series, brightest, factor, name, layout):
     model = rh.Model(brightest, ["a", None, "c"], RESOLUTION * factor)
     area = AREAS[name]
     folder = tmp_path / "new" / "cover"
-    cover = series.segment_to_folder(model, folder, area, overlap=8, tile_size=100)
+    cover = series.segment_to_folder(
+        model, folder, area, overlap=8, tile_size=100, layout=layout
+    )
     assert cover.bands == ["class"] and cover.dtype == "uint8"
     assert cover.grid.resolution == RESOLUTION * factor
     # the same as segment, on both sides of the edges of the tiles
-    once = series.segment(model, area, overlap=8)
+    once = series.segment(model, area, overlap=8, layout=layout)
+    # the same classes wherever the windows are
+    grid = series.segment(model, area, overlap=8)
+    assert (once.valid == grid.valid).all()
+    assert (once["class"] == grid["class"])[once.valid].all()
     read = cover.read(area)
     assert read.origin == once.origin
     assert (read.valid == once.valid).all() and once.valid.any()
@@ -223,14 +302,28 @@ def test_segment_to_folder_goes_on(tmp_path, series, brightest, monkeypatch):
     expected = whole.read(area)
     paths[1].unlink()
     calls = []
-    segment = rh.RasterSeries.segment
+    codes = rh.RasterSeries._codes
     monkeypatch.setattr(
         rh.RasterSeries,
-        "segment",
-        lambda *args: calls.append(args[2]) or segment(*args),
+        "_codes",
+        lambda *args: calls.append(args[2]) or codes(*args),
     )
     again = series.segment_to_folder(model, tmp_path / "a", area, **options)
     assert len(calls) == 1 and again.read(area).equals(expected)
+    # a window in several tiles is computed once
+    calls.clear()
+    series.segment_to_folder(model, tmp_path / "b", area, **options)
+    cores = pd.concat(calls)["core"]
+    assert len(calls) == 4 and len(cores) == len(series.windows(area, SIZE, 8))
+    assert not cores.duplicated().any()
+    # a folder written before the layouts
+    path = tmp_path / "a" / "segment.json"
+    call = json.loads(path.read_text(encoding="utf-8"))
+    assert call.pop("layout") == "grid"
+    path.write_text(json.dumps(call), encoding="utf-8")
+    series.segment_to_folder(model, tmp_path / "a", area, **options)
+    with pytest.raises(ValueError, match="another call .layout."):
+        series.segment_to_folder(model, tmp_path / "a", area, **options, layout="bands")
     # not the tiles of another call
     with pytest.raises(ValueError, match="another call .area."):
         other = (LEFT, TOP - 100, LEFT + 90, TOP)
@@ -382,3 +475,12 @@ def test_integer_model(tmp_path, folder):
     assert (cover["class"] == series.read(area).data.argmax(axis=0)).all()
     with pytest.raises(ValueError, match="cannot be used"):
         series.segment(rh.Model(path, ["a", "b", "c"], 0.5, std=2), area, overlap=0)
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [({"layout": "band"}, "layout"), ({"buffer": -1}, "buffer")],
+)
+def test_windows_wrong_options(series, options, message):
+    with pytest.raises(ValueError, match=message):
+        series.windows((LEFT + 3, TOP - 50, LEFT + 60, TOP - 20), SIZE, **options)
