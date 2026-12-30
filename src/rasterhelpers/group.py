@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import shapely
 
-from . import _plan
+from . import _plan, _reader
 from ._pixels import inside
 from ._stats import Parts
 from .grid import Grid
@@ -76,7 +76,8 @@ class Group:
             self._windows, self.series.grid.tile_size, tiles, files
         )
         _, once, number = np.unique(blocks.key, return_index=True, return_inverse=True)
-        read = list(self.series._read_blocks(blocks.take(once), files))
+        factor = _reader.decoded_factor(files, self._factor)
+        read = list(self.series._read_blocks(blocks.take(once), files, factor))
         held = {i: (data, valid) for i, data, valid in read}
         del read
         # the blocks of an image follow each other

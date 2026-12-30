@@ -398,7 +398,9 @@ class RasterSeries:
         factor : int, default 1
             Average squares of ``factor`` pixels: 4 to read an image of 5 cm at
             20 cm. The averages leave out the pixels without data. The squares are
-            the same for all the areas. Not for codes, such as land cover.
+            the same for all the areas. Not for codes, such as land cover. With 2, 4
+            or 8, the JPEG images are averaged while they are decoded: several times
+            faster, and at most a few levels away from the mean of the pixels.
         max_pixels : int or None, default 100_000_000
             Largest number of pixels to read, before the average; None for no
             limit.
@@ -431,7 +433,7 @@ class RasterSeries:
             windows[0],
             blocks,
             files,
-            self._read_blocks(blocks, files),
+            self._read_blocks(blocks, files, _reader.decoded_factor(files, factor)),
             polygon,
             (names, selected),
             factor,
@@ -995,12 +997,15 @@ class RasterSeries:
         return (item[found], tile[found], tile_x[found], tile_y[found]), files
 
     def _read_blocks(
-        self, blocks: _plan.Blocks, files: dict[int, _reader.TiffFile]
+        self,
+        blocks: _plan.Blocks,
+        files: dict[int, _reader.TiffFile],
+        factor: int = 1,
     ) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
         positions = {tile: i for i, tile in enumerate(files)}
         number = np.array([positions[tile] for tile in blocks.tile.tolist()], int)
         return _reader.read_blocks(
-            list(files.values()), number, blocks.block_x, blocks.block_y
+            list(files.values()), number, blocks.block_x, blocks.block_y, factor
         )
 
     def _block_window(self, blocks: _plan.Blocks, i: int, files) -> tuple[int, ...]:
@@ -1029,26 +1034,33 @@ class RasterSeries:
         factor: int,
     ) -> Raster:
         """Image of a window, from its blocks: position in ``blocks``, pixels and
-        if they have data."""
+        if they have data. The blocks are already averaged when the files allow it."""
         names, selected = bands
+        # size of the pixels of the blocks, in pixels of the grid
+        decoded = _reader.decoded_factor(files, factor)
         first_row, first_col, height, width = window.tolist()
         fill = _reader.as_dtype(self.nodata, np.dtype(self.dtype))
         fill = 0 if fill is None else fill
-        data = np.full((len(selected), height, width), fill, dtype=self.dtype)
-        valid = np.zeros((height, width), dtype=bool)
+        shape = height // decoded, width // decoded
+        data = np.full((len(selected), *shape), fill, dtype=self.dtype)
+        valid = np.zeros(shape, dtype=bool)
         for i, pixels, pixels_valid in found:
             row, col, rows, cols = self._block_window(blocks, i, files)
             # of the block in the window
             row, col = row - first_row, col - first_col
             top, left = max(row, 0), max(col, 0)
             bottom, right = min(row + rows, height), min(col + cols, width)
+            # exact divisions: the window, the tiles and the blocks are multiples
+            top, bottom, left, right, row, col = (
+                value // decoded for value in (top, bottom, left, right, row, col)
+            )
             target = slice(top, bottom), slice(left, right)
             source = slice(top - row, bottom - row), slice(left - col, right - col)
             for band, position in enumerate(selected):
                 data[band][target] = pixels[position][source]
             valid[target] = pixels_valid[source]
 
-        if factor > 1:
+        if factor > decoded:
             data, valid = reduce(data, valid, factor, fill)
         resolution = self.grid.resolution
         origin = (

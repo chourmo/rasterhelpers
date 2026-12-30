@@ -40,6 +40,9 @@ image.valid  # False without data, or outside of the polygon
 image.bounds, image.transform
 ```
 
+With a `factor` of 2, 4 or 8, the JPEG images are averaged while they are decoded: 4 to
+8 times faster, for values a few levels at most from the mean of the pixels.
+
 The images can be used in computations, pixel by pixel, when they have the same
 position. `==` compares the pixels, as in numpy; `equals` the whole images.
 

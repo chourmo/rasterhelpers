@@ -3,6 +3,14 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## Not released
+
+- `read`, `groups`, `map` and the models average the JPEG images while decoding them
+  when `factor` is 2, 4 or 8: 4 to 8 times faster in our tests. The values change by a
+  few levels at most from the mean of the pixels. The blocks which have pixels without
+  data, the images with a nodata value and the other formats are read as before.
+- Pillow is now required.
+
 ## 0.5.0 (2026-12-29)
 
 - `RasterSeries.segment_to_folder`: the classes of `segment` for an area of any size,
