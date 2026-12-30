@@ -369,3 +369,92 @@ def test_a_file_which_changes(tmp_path):
     path.unlink()
     with pytest.raises(FileNotFoundError):
         series.sample(centers([1], [1]))
+
+
+# --- JPEG images averaged while decoding -------------------------------------
+
+
+@pytest.fixture(scope="module")
+def smooth():
+    """An image with waves of all the colors, 400 x 600 pixels, as a photograph."""
+    row, col = np.mgrid[:400, :600]
+    waves = [np.sin(row / a) + np.cos(col / b) for a, b in ((9, 14), (17, 8), (11, 23))]
+    return np.stack([(127 + 60 * w).astype("uint8") for w in waves])
+
+
+JPEG = {"compress": "jpeg", "photometric": "ycbcr", "jpeg_quality": 90}
+
+
+def exact(series, monkeypatch, *args, **options):
+    """The same image without the reduced decoding."""
+    with monkeypatch.context() as patch:
+        patch.setattr(_reader, "_JPEG_FACTORS", ())
+        return series.read(*args, **options)
+
+
+@pytest.mark.parametrize("factor", [2, 4, 8])
+@pytest.mark.parametrize("bands", [3, 1])
+def test_jpeg_is_averaged_while_decoding(tmp_path, smooth, monkeypatch, factor, bands):
+    options = JPEG if bands == 3 else JPEG | {"photometric": "minisblack"}
+    write_tiles(tmp_path / "t", smooth[:bands], missing={(1, 1)}, **options)
+    series = rh.RasterSeries.from_folder(tmp_path / "t")
+    # across the tiles, and out of them
+    area = (ORIGIN[0] - 20, ORIGIN[1] - 170, ORIGIN[0] + 230, ORIGIN[1] - 13)
+
+    image = series.read(area, factor=factor)
+    plain = exact(series, monkeypatch, area, factor=factor)
+
+    assert image.origin == plain.origin and image.resolution == plain.resolution
+    assert (image.valid == plain.valid).all() and 0 < image.valid.mean() < 1
+    gap = np.abs(image.data.astype(int) - plain.data)[:, image.valid]
+    assert gap.mean() < 1.5 and gap.max() < 12
+    assert (image.data[:, ~image.valid] == 0).all()
+
+
+def test_jpeg_blocks_with_a_mask(tmp_path, smooth, monkeypatch):
+    mask = np.ones((400, 600), dtype=bool)
+    mask[:70, :101] = False
+    masks = (mask * 255).astype("uint8")
+    write_tiles(tmp_path / "t", smooth, masks=masks, **JPEG)
+    series = rh.RasterSeries.from_folder(tmp_path / "t")
+
+    image = series.read(series.bounds, factor=4)
+    plain = exact(series, monkeypatch, series.bounds, factor=4)
+
+    assert (image.valid == plain.valid).all() and not image.valid.all()
+    # the block with some pixels without data is averaged as before
+    assert (image.data[:, :32, 16:32] == plain.data[:, :32, 16:32]).all()
+    assert np.abs(image.data.astype(int) - plain.data).mean() < 1.5
+
+
+def test_groups_of_jpeg_images(tmp_path, smooth):
+    write_tiles(tmp_path / "t", smooth, **JPEG)
+    series = rh.RasterSeries.from_folder(tmp_path / "t")
+    windows = series.windows(series.bounds, size=20, overlap=4, factor=4)
+
+    for label, _, image in next(iter(series.groups(windows, factor=4))):
+        alone = series.read(windows.geometry[label], factor=4)
+        assert (image.data == alone.data).all() and (image.valid == alone.valid).all()
+
+
+@pytest.mark.parametrize(
+    "factor, options",
+    [
+        (3, JPEG),
+        (16, JPEG),
+        (4, {"compress": "deflate"}),
+        # the decoder would take its colors for another space
+        (4, {"compress": "jpeg", "photometric": "rgb"}),
+        (4, JPEG | {"nodata": 0}),
+    ],
+)
+def test_other_images_are_averaged_after_the_decoding(
+    tmp_path, smooth, monkeypatch, factor, options
+):
+    write_tiles(tmp_path / "t", smooth, **options)
+    series = rh.RasterSeries.from_folder(tmp_path / "t")
+
+    image = series.read(series.bounds, factor=factor)
+
+    plain = exact(series, monkeypatch, series.bounds, factor=factor)
+    assert (image.data == plain.data).all() and (image.valid == plain.valid).all()
