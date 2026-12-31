@@ -146,6 +146,17 @@ rh.Raster.from_frame(table, pixels.crs, image.resolution).to_tiff("sky.tif")
 - Where the surface is missing, nothing hides the sun: the number of points concerned
   is in the log.
 
+## Polygons as tiles
+
+```python
+cover = rh.rasterize_to_folder("cosia/2023-01-01", "cosia_20cm/2023-01-01", "numero", streets)
+cover.sample(points)
+```
+
+Writes the codes of the polygons of vector files, such as the land cover CoSIA of the
+IGN, in a folder of GeoTIFF tiles, 20 cm by default. The tiles already there are kept:
+call it again with a larger area. Use a folder by edition. It needs rasterio, optional.
+
 ## Models
 
 A model in the ONNX format, applied to an area much larger than its images. It needs

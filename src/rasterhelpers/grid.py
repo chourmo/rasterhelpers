@@ -206,11 +206,15 @@ class Grid:
 
     # --- arrays, for the package ----------------------------------------
 
-    def _locate(self, points) -> tuple[np.ndarray, ...]:
-        """tile_x, tile_y, row, col, and if each point is known (the others get
-        zeros)."""
+    def _coordinates(self, points) -> tuple[np.ndarray, np.ndarray]:
+        """Coordinates of the points in the CRS of the grid, NaN without any"""
         if not isinstance(points, gpd.GeoDataFrame | gpd.GeoSeries):
-            raise TypeError("points must be a GeoSeries or a GeoDataFrame")
+            if isinstance(points, pd.DataFrame) and {"x", "y"} <= set(points):
+                return tuple(points[c].to_numpy(float, na_value=np.nan) for c in "xy")
+            raise TypeError(
+                "points must be a GeoSeries, a GeoDataFrame or a DataFrame with the "
+                "columns x and y"
+            )
         points = points.geometry
         if points.crs is None:
             raise ValueError("the points have no CRS, set it with set_crs")
@@ -218,11 +222,19 @@ class Grid:
         # -1: missing geometry
         if not np.isin(kinds, [shapely.GeometryType.POINT, -1]).all():
             raise ValueError("all the geometries must be points")
-        points = points.to_crs(self.crs)
+        # to_crs also computes between two descriptions of the same CRS
+        if points.crs != self.crs:
+            points = points.to_crs(self.crs)
         # an empty point has no coordinates
         xy, position = shapely.get_coordinates(points.array, return_index=True)
         x, y = np.full((2, len(points)), np.nan)
         x[position], y[position] = xy.T
+        return x, y
+
+    def _locate(self, points) -> tuple[np.ndarray, ...]:
+        """tile_x, tile_y, row, col, and if each point is known (the others get
+        zeros)."""
+        x, y = self._coordinates(points)
         known = np.isfinite(x) & np.isfinite(y)
         col = pixel_floor((np.where(known, x, 0) - self.origin[0]) / self.resolution)
         row = pixel_floor((self.origin[1] - np.where(known, y, 0)) / self.resolution)
