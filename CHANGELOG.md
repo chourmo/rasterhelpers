@@ -3,6 +3,16 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## Unreleased
+
+- `rasterize_to_folder`: the codes of polygons, such as those of CoSIA (land cover of
+  the IGN), written in a folder of tiles that `RasterSeries` reads. Called again, with a
+  larger area or after an interruption, it only makes the missing tiles. It needs
+  rasterio, optional.
+- `sample` takes the coordinates of the points in the CRS of the series, a DataFrame with
+  the columns `x` and `y`, and is faster: the points already in this CRS are not
+  projected again.
+
 ## 0.6.0 (2026-12-30)
 
 - `read`, `groups`, `map` and the models average the JPEG images while decoding them

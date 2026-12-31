@@ -46,6 +46,8 @@ _COLUMNS = ["tile_x", "tile_y", "path", "geometry"]
 _TOLERANCE = 0.01
 # largest image of the surface around points, in pixels
 _MAX_SURFACE = 100_000_000
+# largest rectangle of tiles where their files are found in a table
+_MAX_LOOKUP = 10_000_000
 # pixel without data in the files of segment_to_folder
 _NO_CLASS = 255
 
@@ -305,7 +307,7 @@ class RasterSeries:
 
     def sample(
         self,
-        points: gpd.GeoSeries | gpd.GeoDataFrame,
+        points: gpd.GeoSeries | gpd.GeoDataFrame | pd.DataFrame,
         bands: list[str] | None = None,
     ) -> pd.DataFrame:
         """Value of the pixel under each point.
@@ -314,8 +316,9 @@ class RasterSeries:
 
         Parameters
         ----------
-        points : geopandas.GeoSeries or geopandas.GeoDataFrame
-            Points, in any CRS.
+        points : geopandas.GeoSeries, geopandas.GeoDataFrame or pandas.DataFrame
+            Points, in any CRS; or their coordinates in the CRS of the series, in the
+            columns ``x`` and ``y``: much faster for millions of points.
         bands : list of str, optional
             Bands to read, all by default.
 
@@ -339,25 +342,24 @@ class RasterSeries:
             block_width = np.array([f.block_width for f in files])[file]
             block_height = np.array([f.block_height for f in files])[file]
             row, col = row[order], col[order]
-            blocks = pd.DataFrame(
-                {
-                    "file": file,
-                    "block_y": row // block_height,
-                    "block_x": col // block_width,
-                }
-            )
+            # number of the block of each point, sorted by file, row and column
+            block_y, block_x = row // block_height, col // block_width
+            wide, high = int(block_x.max()) + 1, int(block_y.max()) + 1
+            key = (file * high + block_y) * wide + block_x
+            count = len(used) * high * wide
+            if count <= 1 << 16:
+                # sorted without comparisons
+                key = key.astype("uint16")
             # the points of a block follow each other
-            group = blocks.groupby(list(blocks), sort=True).ngroup().to_numpy()
-            by_block = np.argsort(group, kind="stable")
-            starts = np.flatnonzero(np.diff(group[by_block], prepend=-1))
+            by_block = np.argsort(key, kind="stable")
+            starts = np.flatnonzero(np.diff(key[by_block].astype("int64"), prepend=-1))
             ends = np.append(starts[1:], len(by_block))
-            blocks = blocks.iloc[by_block[starts]]
+            first = by_block[starts]
+            blocks = file[first], block_x[first], block_y[first]
             row, col = (row % block_height)[by_block], (col % block_width)[by_block]
             order = order[by_block]
             # a turn by block, not by point
-            for i, data, data_valid in _reader.read_blocks(
-                files, *(blocks[c].to_numpy() for c in ("file", "block_x", "block_y"))
-            ):
+            for i, data, data_valid in _reader.read_blocks(files, *blocks):
                 part = slice(starts[i], ends[i])
                 pixels = row[part], col[part]
                 values[:, order[part]] = data[selected][:, *pixels]
@@ -1170,11 +1172,34 @@ class RasterSeries:
             ]
         )
 
+    @cached_property
+    def _lookup(self) -> tuple[int, int, np.ndarray] | None:
+        """First column, first row and position of the tiles in ``tiles`` by row and
+        column, -1 without file; None when they are too far apart"""
+        x, y = (self.tiles[c].to_numpy(dtype="int64") for c in ("tile_x", "tile_y"))
+        if not len(x):
+            return None
+        left, top = int(x.min()), int(y.min())
+        shape = int(y.max()) - top + 1, int(x.max()) - left + 1
+        if shape[0] * shape[1] > _MAX_LOOKUP:
+            return None
+        table = np.full(shape, -1)
+        table[y - top, x - left] = np.arange(len(x))
+        return left, top, table
+
     def _find(self, tile_x: np.ndarray, tile_y: np.ndarray) -> np.ndarray:
         """Position of tiles in ``tiles``, -1 when there is no file."""
-        # few different tiles, even for millions of points
-        code, pairs = pd.MultiIndex.from_arrays([tile_x, tile_y]).factorize()
-        return self._index.get_indexer(pairs)[code]
+        if self._lookup is None:
+            # few different tiles, even for millions of points
+            code, pairs = pd.MultiIndex.from_arrays([tile_x, tile_y]).factorize()
+            return self._index.get_indexer(pairs)[code]
+        left, top, table = self._lookup
+        row, col = tile_y - top, tile_x - left
+        there = (row >= 0) & (row < table.shape[0])
+        there &= (col >= 0) & (col < table.shape[1])
+        res = np.full(len(row), -1)
+        res[there] = table[row[there], col[there]]
+        return res
 
     def _open(self, positions: np.ndarray) -> list[_reader.TiffFile]:
         """Open tiles, and check that they are still those of the series."""

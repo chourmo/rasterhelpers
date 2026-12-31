@@ -199,6 +199,25 @@ def test_sample_bands_and_crs(series, image):
         series.sample(points, bands=["infrared"])
 
 
+def test_sample_coordinates(series, monkeypatch):
+    points = centers([10, 250, 9000], [20, 30, 9000])
+    table = pd.DataFrame({"x": points.x, "y": points.y, "other": 1})
+    table.loc[len(table)] = [None, None, 1]
+    expected = series.sample(points)
+
+    found = series.sample(table)
+    pd.testing.assert_frame_equal(found.iloc[:3], expected)
+    assert found.iloc[3].isna().all()
+    # the tiles too far apart for a table
+    monkeypatch.setattr("rasterhelpers.series._MAX_LOOKUP", 0)
+    other = rh.RasterSeries(
+        series.grid, series.tiles, series.bands, series.dtype, series.nodata
+    )
+    pd.testing.assert_frame_equal(other.sample(points), expected)
+    with pytest.raises(TypeError, match="columns x and y"):
+        series.sample(table[["x"]])
+
+
 def test_sample_without_data(series, tmp_path):
     points = gpd.GeoSeries(
         [None, shapely.Point(), shapely.Point(0, 0)], crs="EPSG:2154"
