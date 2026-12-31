@@ -3,6 +3,15 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## Unreleased
+
+- `rasterize_to_folder` is two to four times faster to draw land covers whose large
+  polygons were cut in pieces before, as `split_polygons` of geometryhelpers does. A few
+  pixels on the outlines can change.
+- `rasterize_to_folder` no longer fills the holes of a very large polygon in some squares
+  of 500 pixels: buildings could take the code of the ground around them. Make again the
+  tiles drawn from files with polygons of hundreds of thousands of points.
+
 ## 0.8.0 (2026-12-31)
 
 - `rasterize_to_folder` reads GeoParquet files, with the `bbox` column that geopandas

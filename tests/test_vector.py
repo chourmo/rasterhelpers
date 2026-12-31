@@ -62,6 +62,24 @@ def test_rasterize(files, tmp_path, monkeypatch, large, square):
     assert not list((tmp_path / "a" / "b").glob("*.part"))
 
 
+def test_rasterize_invalid(tmp_path, monkeypatch):
+    # an outline that crosses itself, cut in squares
+    monkeypatch.setattr(_vector, "_LARGE", 3)
+    monkeypatch.setattr(_vector, "_SQUARE", 70)
+    bow = shapely.Polygon([(0, 0), (90, 90), (90, 0), (0, 90)])
+    bow = shapely.transform(bow, lambda xy: xy + [LEFT + 5, TOP - 95])
+    assert not bow.is_valid
+    frame = gpd.GeoDataFrame({"numero": [4]}, geometry=[bow], crs=2154)
+    frame.to_file(tmp_path / "bow.gpkg")
+    area = (LEFT + 10, TOP - 90, LEFT + 90, TOP - 10)
+    cover = rh.rasterize_to_folder(
+        tmp_path / "bow.gpkg", tmp_path / "t", "numero", area, **OPTIONS
+    )
+    image = cover.read((LEFT, TOP - 100, LEFT + 100, TOP))
+    assert image.valid.mean() == pytest.approx(0.405, abs=0.003)
+    assert (image["class"][image.valid] == 4).all()
+
+
 def test_rasterize_goes_on(files, tmp_path):
     first = sorted(files.glob("*.gpkg"))[:1]
     small = shapely.box(LEFT + 10, TOP - 90, LEFT + 90, TOP - 10)
