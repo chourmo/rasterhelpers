@@ -22,8 +22,9 @@ from .series import _NO_CLASS, RasterSeries
 logger = logging.getLogger(__name__)
 
 # side of the squares drawn one by one, in pixels, and number of points above which a
-# polygon is cut in squares before: the paved ground of a city is a single polygon
-_SQUARE, _LARGE = 500, 5000
+# polygon is cut in squares before: else it is drawn whole in each square it touches.
+# The paved ground of a city is one polygon of a million points, or pieces of thousands
+_SQUARE, _LARGE = 500, 1000
 # the underscore hides it from the readers of a folder of data, as pyarrow
 _CALL = "_rasterize.json"
 
@@ -269,6 +270,25 @@ def _check_folder(folder: Path, call: dict, sizes: dict, used: np.ndarray) -> No
     path.write_text(text + "\n", encoding="utf-8")
 
 
+def _cut(
+    shapes: np.ndarray,
+    left: float,
+    bottom: float,
+    right: float,
+    top: float,
+    margin: float,
+) -> np.ndarray:
+    """Parts of polygons in a box and a margin around it. Not with clip_by_rect: it
+    sometimes fills the holes of large polygons (seen with GEOS 3.15.1)"""
+    box = shapely.box(left - margin, bottom - margin, right + margin, top + margin)
+    try:
+        return shapely.intersection(shapes, box)
+    except shapely.errors.GEOSException:
+        # an invalid polygon. Not checked before: slow with a million points
+        options = {"method": "structure", "keep_collapsed": False}
+        return shapely.intersection(shapely.make_valid(shapes, **options), box)
+
+
 def _draw(
     parts: gpd.GeoDataFrame,
     column: str,
@@ -292,21 +312,19 @@ def _draw(
     large = shapely.get_num_coordinates(shapes) > _LARGE
     tree = shapely.STRtree(shapes)
     left, top = corner
-    side = _SQUARE * resolution
+    side, height = _SQUARE * resolution, size * resolution
     count = math.ceil(size / _SQUARE)
     for col in range(count):
         # a pixel of margin: the cuts are not on the squares
         x = left + col * side
         strip = shapes.copy()
-        box = x - resolution, top - size * resolution, x + side + resolution, top
-        strip[large] = shapely.clip_by_rect(shapes[large], *box)
+        strip[large] = _cut(shapes[large], x, top - height, x + side, top, resolution)
         for row in range(count):
             y = top - row * side
             near = np.sort(tree.query(shapely.box(x, y - side, x + side, y)))
-            box = x - resolution, y - side - resolution, x + side + resolution
             pieces = strip[near]
             cut = large[near]
-            pieces[cut] = shapely.clip_by_rect(pieces[cut], *box, y + resolution)
+            pieces[cut] = _cut(pieces[cut], x, y - side, x + side, y, resolution)
             some = ~shapely.is_empty(pieces)
             if not some.any():
                 continue
