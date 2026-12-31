@@ -3,7 +3,7 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
-## Unreleased
+## 0.8.1 (2026-12-31)
 
 - `rasterize_to_folder` is two to four times faster to draw land covers whose large
   polygons were cut in pieces before, as `split_polygons` of geometryhelpers does. A few
