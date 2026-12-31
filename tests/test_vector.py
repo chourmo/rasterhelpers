@@ -4,6 +4,7 @@ import json
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import pytest
 import shapely
 from rasterio.features import rasterize
@@ -72,6 +73,63 @@ def test_rasterize_goes_on(files, tmp_path):
     assert len(cover) == 4 and path.stat().st_mtime_ns == before
     kept = json.loads((tmp_path / "_rasterize.json").read_text(encoding="utf-8"))
     assert sorted(kept["files"]) == ["part_0.gpkg", "part_1.gpkg"]
+
+
+@pytest.fixture(scope="module")
+def parquet(files, tmp_path_factory):
+    """The same polygons in one file, in the folders of a catalog"""
+    path = tmp_path_factory.mktemp("parquet") / "zone=D013" / "numero=9" / "a.parquet"
+    path.parent.mkdir(parents=True)
+    frames = [gpd.read_file(x) for x in sorted(files.glob("*.gpkg"))]
+    frame = pd.concat(frames, ignore_index=True).rename_geometry("shape")
+    frame.to_parquet(path, write_covering_bbox=True, row_group_size=10)
+    return path
+
+
+def test_rasterize_parquet(files, parquet, tmp_path):
+    for source in (parquet, parquet.parent):
+        folder = tmp_path / source.name
+        cover = rh.rasterize_to_folder(source, folder, "numero", AREA, **OPTIONS)
+        image = cover.read((LEFT, TOP - 200, LEFT + 200, TOP))
+        codes = np.where(image.valid, image["class"], 255)
+        assert (codes == expected(files)).mean() > 0.9999
+    # the usual name of the geometry
+    frame = gpd.read_parquet(parquet, partitioning=None).rename_geometry("geometry")
+    frame.to_parquet(tmp_path / "usual.parquet", write_covering_bbox=True)
+    usual = rh.rasterize_to_folder(
+        tmp_path / "usual.parquet", tmp_path / "u", "numero", AREA, **OPTIONS
+    )
+    again = usual.read((LEFT, TOP - 200, LEFT + 200, TOP))
+    assert (again.data == image.data).all()
+    # beside a GeoPackage
+    both = [parquet, *files.glob("*.gpkg")]
+    assert len(rh.rasterize_to_folder(both, tmp_path / "b", "numero", AREA)) == 1
+
+
+def test_rasterize_parquet_errors(parquet, tmp_path):
+    frame = gpd.read_parquet(parquet, partitioning=None)
+    path = tmp_path / "a.parquet"
+
+    def call(**options):
+        rh.rasterize_to_folder(path, tmp_path / "t", "numero", AREA, **options)
+
+    frame.to_parquet(path)
+    with pytest.raises(ValueError, match="no bbox column"):
+        call()
+    pd.DataFrame(frame[["numero"]]).to_parquet(path)
+    with pytest.raises(ValueError, match="not a GeoParquet"):
+        call()
+    frame.to_crs(4326).to_parquet(path, write_covering_bbox=True)
+    with pytest.raises(ValueError, match="not a projected"):
+        call()
+    frame.set_crs(None, allow_override=True).to_parquet(path, write_covering_bbox=True)
+    with pytest.raises(ValueError, match="same CRS"):
+        call()
+    frame.iloc[:0].to_parquet(path, write_covering_bbox=True)
+    with pytest.raises(ValueError, match="no file covers"):
+        call()
+    with pytest.raises(ValueError, match="no layers"):
+        call(layer="a")
 
 
 def test_rasterize_another_edition(files, tmp_path):

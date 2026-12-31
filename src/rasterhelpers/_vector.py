@@ -10,6 +10,7 @@ from pathlib import Path
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pyogrio
 import pyproj
 import shapely
@@ -50,8 +51,11 @@ def rasterize_to_folder(
     Parameters
     ----------
     files : str, pathlib.Path or sequence of them
-        Vector files read by GDAL, or a folder of GeoPackages, all in the same
-        projected CRS. They may cover different places.
+        Vector files read by GDAL, or GeoParquet files, all in the same projected CRS.
+        A folder gives its GeoPackages, or its Parquet files if it has none. They may
+        cover different places. A Parquet file needs the ``bbox`` column that geopandas
+        writes with ``write_covering_bbox=True``: sorted by place, a single file of a
+        whole department is read as fast as many small ones.
     folder : str or pathlib.Path
         Created if needed. It also gets ``_rasterize.json``: the arguments of the call
         and the files used.
@@ -65,7 +69,7 @@ def rasterize_to_folder(
         Side of the tiles, in pixels. The tiles are aligned on the multiples of their
         side.
     layer : str, optional
-        Layer of the files, needed when they have several ones.
+        Layer of the files, needed when they have several ones. Not for Parquet files.
     workers : int, default 4
         Tiles computed at the same time.
 
@@ -79,8 +83,8 @@ def rasterize_to_folder(
     ImportError
         Without rasterio, which is optional.
     ValueError
-        If the folder has tiles of another call or of other files, or if no file
-        covers the area.
+        If the folder has tiles of another call or of other files, if no file covers
+        the area, or if a Parquet file is not a GeoParquet file with a ``bbox`` column.
 
     Examples
     --------
@@ -128,12 +132,8 @@ def rasterize_to_folder(
     logger.info("rasterize_to_folder: %d tiles, %d to write", len(paths), len(todo))
 
     def write(n: int) -> bool:
-        options = {"layer": layer, "columns": [column]}
-        options |= {"bbox": tuple(shapely.bounds(boxes[n])), "use_arrow": True}
-        parts = [
-            pyogrio.read_dataframe(sources["path"][name], **options)
-            for name in found[n]
-        ]
+        box = tuple(shapely.bounds(boxes[n]))
+        parts = [_read(sources["path"][x], layer, column, box) for x in found[n]]
         parts = pd.concat([p for p in parts if len(p)] or parts[:1], ignore_index=True)
         codes = _draw(parts, column, (left[n], top[n]), resolution, size)
         valid = codes != _NO_CLASS
@@ -165,25 +165,81 @@ def _sources(files, layer: str | None) -> tuple[pd.DataFrame, pyproj.CRS]:
     """The files by name: path, size in bytes and box; and their CRS"""
     if isinstance(files, str | Path):
         path = Path(files)
-        files = sorted(path.glob("*.gpkg")) if path.is_dir() else [path]
+        files = [path]
+        if path.is_dir():
+            files = sorted(path.glob("*.gpkg")) or sorted(path.glob("*.parquet"))
     files = [Path(x) for x in files]
     if not files:
         raise FileNotFoundError("no vector file")
     names = [x.name for x in files]
     if len(set(names)) < len(names):
         raise ValueError("two files have the same name")
-    infos = [pyogrio.read_info(x, layer=layer, force_total_bounds=True) for x in files]
-    systems = {info["crs"] for info in infos}
+    infos = [_describe(x, layer) for x in files]
+    systems = {None if crs is None else crs_name(crs) for crs, _ in infos}
     if len(systems) > 1 or None in systems:
         raise ValueError("the files do not have the same CRS")
-    crs = pyproj.CRS(systems.pop())
+    crs = infos[0][0]
     if not crs.is_projected:
         raise ValueError(f"{crs.name} is not a projected CRS")
-    empty = shapely.Polygon()
-    boxes = [shapely.box(*x["total_bounds"]) if x["features"] else empty for x in infos]
+    boxes = [box for _, box in infos]
     sizes = [x.stat().st_size for x in files]
     table = pd.DataFrame({"path": files, "size": sizes, "box": boxes}, index=names)
     return table, crs
+
+
+def _is_parquet(path: Path) -> bool:
+    return path.suffix.lower() in (".parquet", ".geoparquet")
+
+
+def _geo(path: Path) -> tuple[str, dict, int]:
+    """Name of the geometry column of a GeoParquet file, what is said of it, and number
+    of rows"""
+    footer = pq.read_metadata(path)
+    text = (footer.metadata or {}).get(b"geo")
+    if text is None:
+        raise ValueError(f"{path.name} is not a GeoParquet file")
+    geo = json.loads(text)
+    name = geo["primary_column"]
+    return name, geo["columns"][name], footer.num_rows
+
+
+def _describe(
+    path: Path, layer: str | None
+) -> tuple[pyproj.CRS | None, shapely.Polygon]:
+    """CRS and box of a file"""
+    if _is_parquet(path):
+        if layer is not None:
+            raise ValueError(f"{path.name} has no layers: leave out layer")
+        _, geo, rows = _geo(path)
+        if rows and ("covering" not in geo or "bbox" not in geo):
+            raise ValueError(
+                f"{path.name} has no bbox column: write it with "
+                "to_parquet(write_covering_bbox=True) of geopandas"
+            )
+        # without the key, the standard says longitudes and latitudes
+        crs, box = geo.get("crs", "OGC:CRS84"), np.array(geo.get("bbox", []), float)
+        # with heights, there are six values
+        box = np.r_[box[:2], box[len(box) // 2 :][:2]]
+        filled = rows and np.isfinite(box).all()
+    else:
+        info = pyogrio.read_info(path, layer=layer, force_total_bounds=True)
+        crs, box, filled = info["crs"], info["total_bounds"], info["features"]
+    crs = None if crs is None else pyproj.CRS(crs)
+    return crs, shapely.box(*box) if filled else shapely.Polygon()
+
+
+def _read(
+    path: Path, layer: str | None, column: str, box: tuple[float, float, float, float]
+) -> gpd.GeoDataFrame:
+    """The polygons of a file near a box, and their codes"""
+    if not _is_parquet(path):
+        options = {"layer": layer, "columns": [column], "bbox": box, "use_arrow": True}
+        return pyogrio.read_dataframe(path, **options)
+    name, _, _ = _geo(path)
+    # not the columns of the folders year=2026
+    options = {"columns": [column, name], "bbox": box, "partitioning": None}
+    frame = gpd.read_parquet(path, **options)
+    return frame if name == "geometry" else frame.rename_geometry("geometry")
 
 
 def _check_folder(folder: Path, call: dict, sizes: dict, used: np.ndarray) -> None:
