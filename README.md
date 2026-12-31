@@ -157,6 +157,16 @@ Writes the codes of the polygons of vector files, such as the land cover CoSIA o
 IGN, in a folder of GeoTIFF tiles, 20 cm by default. The tiles already there are kept:
 call it again with a larger area. Use a folder by edition. It needs rasterio, optional.
 
+The files are GeoPackages or any format read by GDAL, or GeoParquet files. A single
+Parquet file for a department is the smallest to keep, about a fifth of the GeoPackages
+of CoSIA on one sheet, and the tiles are then made on demand, only where they are needed:
+
+```python
+polygons = polygons.iloc[polygons.hilbert_distance().argsort()]  # sorted by place
+polygons.to_parquet("cosia.parquet", write_covering_bbox=True, row_group_size=20_000)
+cover = rh.rasterize_to_folder("cosia.parquet", "tiles", "numero", streets)
+```
+
 ## Models
 
 A model in the ONNX format, applied to an area much larger than its images. It needs

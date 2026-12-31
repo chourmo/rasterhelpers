@@ -3,6 +3,11 @@
 Changes of rasterhelpers, by version. Versions are published on the
 `https://prefix.dev/urbandev` conda channel.
 
+## 0.8.0 (2026-12-31)
+
+- `rasterize_to_folder` reads GeoParquet files, with the `bbox` column that geopandas
+  writes with `write_covering_bbox=True`: a single file by department is enough.
+
 ## 0.7.0 (2026-12-31)
 
 - `rasterize_to_folder`: the codes of polygons, such as those of CoSIA (land cover of
